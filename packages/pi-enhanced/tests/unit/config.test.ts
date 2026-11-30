@@ -54,6 +54,21 @@ describe("P0 shared configuration regression", () => {
 });
 
 describe("P2-8 memory intelligence configuration", () => {
+	it("enables hybrid E5 retrieval with configurable decay when Memory is enabled", () => {
+		const root = tempDir();
+		const path = join(root, ENHANCED_CONFIG_FILE);
+		const options = { agentDir: root, cwd: root, projectTrusted: false };
+		writeJson(path, { modules: { memory: { enabled: true } } });
+		expect(loadMemoryConfig(options).config.intelligence).toMatchObject({
+			enabled: true, mode: "hybrid", backend: "e5-qdrant", halfLifeDays: 90,
+		});
+		for (const days of [0, 7, 3650, -1]) {
+			writeJson(path, { modules: { memory: { enabled: true, intelligence: { halfLifeDays: days } } } });
+			const loaded = loadMemoryConfig(options);
+			expect(loaded.config.enabled).toBe(days >= 0);
+			if (days >= 0) expect(loaded.config.intelligence.halfLifeDays).toBe(days);
+		}
+	});
 	it("keeps Python retrieval disabled and lexical by default", () => {
 		const root = tempDir();
 		const loaded = loadMemoryConfig({ agentDir: join(root, "agent"), cwd: root, projectTrusted: false });

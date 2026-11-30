@@ -114,10 +114,16 @@ export class SemanticSearchAdapter {
 				const records = await Promise.all(
 					candidates.map(async (candidate) => {
 						const row = await this.service.getVisible(candidate.memoryId, query.visibility);
-						return row && matchesIndexedRevision(row, candidate) && matchesMemoryQuery(row, query) ? row : null;
+						return row && matchesIndexedRevision(row, candidate) && matchesMemoryQuery(row, query)
+							? { record: row, score: candidate.score }
+							: null;
 					}),
 				);
-				semantic = records.filter((row) => row !== null);
+				semantic = rankByAge(
+					records.filter((hit) => hit !== null),
+					this.config.halfLifeDays,
+					Date.now(),
+				);
 				if (!semantic.length && lexical.length && this.service.vectorOutbox.stats().failed)
 					throw new MemoryWorkerError("vector-sync-pending", "Vector sync is awaiting retry");
 			} else {
@@ -212,7 +218,7 @@ export class SemanticSearchAdapter {
 		});
 		this.updateWorkerMetadata(response);
 		const candidates = parseCandidates(response.candidates);
-		const records: MemoryRecord[] = [];
+		const records: Array<{ record: MemoryRecord; score: number }> = [];
 		const now = Date.now();
 		for (const candidate of candidates) {
 			const record = await this.service.getVisible(candidate.memoryId, query.visibility);
@@ -227,9 +233,9 @@ export class SemanticSearchAdapter {
 			if (record.contentRevision !== candidate.contentRevision || record.contentHash !== candidate.contentHash)
 				continue;
 			if (!matchesMemoryQuery(record, query)) continue;
-			records.push(record);
+			records.push({ record, score: candidate.score });
 		}
-		return records;
+		return rankByAge(records, this.config.halfLifeDays, now);
 	}
 
 	private createWorker(): MemoryWorkerClientLike {
@@ -290,6 +296,21 @@ function parseCandidates(value: unknown): VectorCandidate[] {
 			contentHash: candidate.contentHash,
 		};
 	});
+}
+
+function rankByAge(
+	hits: Array<{ record: MemoryRecord; score: number }>,
+	halfLifeDays: number | undefined,
+	now: number,
+) {
+	if (!halfLifeDays) return hits.map((hit) => hit.record);
+	const halfLifeMs = halfLifeDays * 86_400_000;
+	for (const hit of hits) {
+		const ageMs = Math.max(0, now - hit.record.createdAt);
+		// Only positive similarity is evidence of relevance. Aging a negative score would promote it.
+		if (hit.score > 0) hit.score *= 2 ** (-ageMs / halfLifeMs);
+	}
+	return hits.sort((a, b) => b.score - a.score).map((hit) => hit.record);
 }
 
 export function reciprocalRankFusion(

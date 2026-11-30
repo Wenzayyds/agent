@@ -47,6 +47,37 @@ it("classifies local HTTP rate limits, permission, timeout and invalid acknowled
 	}
 });
 
+it("queries Memory after the shared server closes an idle Knowledge connection", async () => {
+	const id = randomUUID();
+	const payload = { schemaVersion: 1, document: "rollout", section: "release" };
+	const requests: string[] = [];
+	const server = createServer((request, response) => {
+		requests.push(request.url ?? "");
+		request.resume();
+		const result = request.url === "/collections/docs/points" ? [] : { points: [{ id, payload, score: 1 }] };
+		response.end(JSON.stringify({ status: "ok", result }));
+	});
+	await new Promise<void>((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(0, "127.0.0.1", resolve);
+	});
+	try {
+		const address = server.address();
+		if (!address || typeof address === "string") throw new Error("Missing HTTP fixture address");
+		const options = { endpoint: `http://127.0.0.1:${address.port}`, dimensions: 2, parsePayload: parseDocument };
+		const docs = new QdrantIndex({ ...options, collectionName: "docs" });
+		const memory = new QdrantIndex({ ...options, collectionName: "memory" });
+		await expect(docs.get([id])).resolves.toEqual([]);
+		// The peer closes the socket before Node has processed the close notification.
+		server.closeIdleConnections();
+		await expect(memory.search([1, 0], { limit: 1 })).resolves.toEqual([{ id, payload, score: 1 }]);
+		expect(requests).toEqual(["/collections/docs/points", "/collections/memory/points/query"]);
+	} finally {
+		server.closeAllConnections();
+		await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+	}
+});
+
 it("checks E5 batch and validates the worker response without a Memory runtime", async () => {
 	let calls = 0;
 	const provider = new E5EmbeddingProvider(() => ({

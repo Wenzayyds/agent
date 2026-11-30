@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | M1 类型与作用域 | `contracts.ts`、`provider.ts`、`service.ts`、`candidate-writer.ts`。SQLite schema v3 在现有 metadata 表加 `memory_type`、`scope_kind`、`scope_id`、`data_json`。 | 保留 ID、旧分类、正文散列、修订、来源和验证证据。按旧分类及任务来源迁移。没有可靠会话或任务归属的旧临时记录留在人工管理视图。覆盖五类写读、重复与作用域隔离、v1 和 v2 升级。 |
 | M2 生命周期 | 现有 CRUD、`governance.ts`、`vector-outbox.ts`。新增与写入同事务的索引任务表，保存 Memory ID、修订、重试时间和确认令牌。删除事件保留审计与散列，SQLite 正文及关联数据按原有方式删除。 | 既有验证、提案、归档和恢复入口继续工作。冲突候选保留供审查。覆盖修订冲突、删除、审计、文件证据消失、过期和数据库重开后的队列状态。 |
-| M3 本地 Embedding 与 Qdrant | `embedding-provider.ts`、Python `e5_embedder.py`、Worker 协议、`qdrant-vector-index.ts` 和 `vector-sync.ts`。Collection 默认 `pi_enhanced_memory_v3`。每个 Point ID 由项目、Memory ID、内容所在修订和模型标识确定性生成。Payload 保存 ID、修订、散列、类型、范围、有效期和流程适用条件。 | `tfidf-svd` 继续作为已有配置的默认后端，`e5-qdrant` 显式启用。真实 Qdrant 验证维度、模型隔离、Payload 过滤和向量删除。真实 E5 在无网容器编码。 |
+| M3 本地 Embedding 与 Qdrant | `embedding-provider.ts`、Python `e5_embedder.py`、Worker 协议、`qdrant-vector-index.ts` 和 `vector-sync.ts`。Collection 默认 `pi_enhanced_memory_v3`。每个 Point ID 由项目、Memory ID、内容所在修订和模型标识确定性生成。Payload 保存 ID、修订、散列、类型、范围、有效期和流程适用条件。 | 以下为原有验证记录，当前默认配置见下节。真实 Qdrant 验证维度、模型隔离、Payload 过滤和向量删除。真实 E5 在无网容器编码。 |
 | M4 类型化检索 | `semantic-search-adapter.ts`、`reader.ts`、`interaction.ts`、`context/memory-source.ts`。沿用 RRF，常量为 60，同分按 ID 稳定排序。 | `lexical`、`semantic`、`hybrid` 继续可用。Working 按会话和时间查询，结构化 Preference 精确匹配主题字段。Semantic、Episodic、Procedural 可索引，后两类支持任务范围、结果或时间排序及适用条件。两个读取出口均回查 SQLite，验证当前作用域、状态、有效期和修订。 |
 | M5 故障与回归 | `fixtures/memory-v3`、`memory-v3.test.ts`、`memory-v3-docker.test.ts`、`test_e5_embedder.py`、`benchmarks/memory-v3`。 | 注入同步中断与迟到写入，验证删除后残留向量、对账修复、停机重启、模型不可用回退及无网容器访问限制。回归在本工作树基线上运行。 |
 
@@ -29,7 +29,9 @@ SQLite 保存正文、结构化数据、来源、证据、状态和审计。项�
 
 `EmbeddingProvider` 提供 `model` 和批量 `encode(texts, "query" | "passage")`。`MemoryVectorIndex` 提供 `ensure`、`upsert`、`remove`、`search`、`list` 和 `get`。测试通过注入这些接口控制故障和写入时序。
 
-在可信项目的 `.pi/pi-enhanced.json` 或 Pi 全局配置中启用本地神经网络检索。启动前预置固定 revision 的权重和 CPU 依赖。宿主可用 `PI_ENHANCED_MEMORY_PYTHON` 指向 Python 可执行文件的绝对路径，用 `PI_ENHANCED_MEMORY_MODEL_CACHE` 指向 Hugging Face hub 缓存的绝对路径。Worker 运行时启用离线模式。
+在可信项目的 `.pi/pi-enhanced.json` 或 Pi 全局配置中设置 `modules.memory.enabled: true`，即启用本地 E5 + Qdrant 和 FTS5 混合检索。显式设置 `mode: "lexical"` 可只用 FTS5，`backend: "tfidf-svd"` 可选原有语义后端。启动前预置固定 revision 的权重和 CPU 依赖。宿主可用 `PI_ENHANCED_MEMORY_PYTHON` 指向 Python 可执行文件的绝对路径，用 `PI_ENHANCED_MEMORY_MODEL_CACHE` 指向 Hugging Face hub 缓存的绝对路径。Worker 运行时启用离线模式。
+
+对语义召回的候选，先用 SQLite 校验权限、版本和有效性，再将正相似度乘以 `2 ** (-距创建天数 / halfLifeDays)`。非正分数保持原值。混合检索将衰减后的语义排名与关键词排名做 RRF 融合。访问旧记忆不会重置年龄。默认半衰期为 90 天，配置接受 0～36500 的整数天数，0 表示关闭衰减。例如可为客服尝试 7 天，为长期合规资料尝试 3650 天。衰减仅改变排序，原始数据、保留期限和审批规则独立管理。
 
 ```json
 {
@@ -40,6 +42,7 @@ SQLite 保存正文、结构化数据、来源、证据、状态和审计。项�
         "enabled": true,
         "backend": "e5-qdrant",
         "mode": "hybrid",
+        "halfLifeDays": 90,
         "qdrantEndpoint": "http://127.0.0.1:6333",
         "requestTimeoutMs": 20000
       }

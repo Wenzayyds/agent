@@ -15,6 +15,7 @@ export interface MemoryIntelligenceConfig {
 	requestTimeoutMs: number;
 	maximumSnapshotRecords: number;
 	semanticCandidates: number;
+	halfLifeDays?: number;
 }
 
 export interface MemoryModuleConfig {
@@ -32,11 +33,13 @@ export interface LoadedMemoryConfig {
 const DEFAULT_CONFIG: MemoryModuleConfig = Object.freeze({
 	enabled: false,
 	intelligence: Object.freeze({
-		enabled: false,
-		mode: "lexical",
+		enabled: true,
+		mode: "hybrid",
+		backend: "e5-qdrant",
+		halfLifeDays: 90,
 		rerankerEnabled: false,
 		startupTimeoutMs: 5_000,
-		requestTimeoutMs: 2_000,
+		requestTimeoutMs: 20_000,
 		maximumSnapshotRecords: 2_000,
 		semanticCandidates: 30,
 	}),
@@ -73,6 +76,7 @@ export function loadMemoryConfig(options: {
 		sources.push(path);
 	}
 	if (errors.length > 0) config.enabled = false;
+	if (!config.enabled) config.intelligence.enabled = false;
 	if (!config.intelligence.enabled) config.intelligence.mode = "lexical";
 	return { config, sources, errors };
 }
@@ -117,6 +121,7 @@ function readPatch(path: string, errors: string[]): MemoryConfigPatch | undefine
 		"requestTimeoutMs",
 		"maximumSnapshotRecords",
 		"semanticCandidates",
+		"halfLifeDays",
 	]);
 	const unknown = Object.keys(intelligence).find((key) => !allowed.has(key));
 	if (unknown) {
@@ -152,6 +157,7 @@ function readPatch(path: string, errors: string[]): MemoryConfigPatch | undefine
 		["requestTimeoutMs", 100, 30_000],
 		["maximumSnapshotRecords", 1, 2_000],
 		["semanticCandidates", 1, 50],
+		["halfLifeDays", 0, 36_500],
 	] as const) {
 		const candidate = intelligence[name];
 		if (candidate === undefined) continue;

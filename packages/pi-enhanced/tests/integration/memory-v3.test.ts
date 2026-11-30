@@ -67,9 +67,8 @@ it("checks a structured preference, a working scope, and a task origin before sa
 	await expect(store.saveCandidate({ ...input, scope: { kind: "project" }, source: { ...source, ref: "task:a:experience:1" } })).rejects.toThrow("does not match");
 });
 
-async function verify(store: MemoryService, input: NewMemoryInput): Promise<MemoryRecord> {
+async function verify(store: MemoryService, input: NewMemoryInput, path = "proof.txt"): Promise<MemoryRecord> {
 	const candidate = await store.saveCandidate(input);
-	const path = "proof.txt";
 	writeFileSync(join(store.scope.rootPath, path), candidate.content);
 	return store.verifyFileFact(candidate.id, { relativePath: path, exactExcerpt: candidate.content }, candidate.revision);
 }
@@ -153,6 +152,37 @@ it("keeps durable retries across reopen and refuses an acknowledgement for an ob
 	await store.delete(restored.id, restored.revision);
 	expect(peer.vectorOutbox.due(4)[0]).toMatchObject({ revision: restored.revision + 1 });
 	expect(await peer.get(restored.id)).toBeNull();
+});
+
+it("ranks authorized vector hits by similarity and configurable age before taking the result limit", async () => {
+	const store = await openStore();
+	const index = fakeIndex();
+	const now = Date.now();
+	const clock = vi.spyOn(Date, "now");
+	try {
+		clock.mockReturnValue(now - 90 * 86_400_000);
+		const older = await verify(store, { kind: "fact", content: "original release policy", source });
+		clock.mockReturnValue(now);
+		const newer = await verify(store, { kind: "fact", content: "recent release policy", source }, "recent.txt");
+		const search = index.search;
+		index.search = async (query) => (await search(query)).map((hit) => ({
+			...hit, score: hit.memoryId === older.id ? 0.9 : 0.6,
+		})).sort((a, b) => b.score - a.score);
+		for (const [halfLifeDays, expected] of [[90, newer.id], [3650, older.id], [0, older.id]] as const) {
+			const adapter = new SemanticSearchAdapter({
+				service: store, vectorIndex: index, embedding, config: { ...config, mode: "semantic", halfLifeDays },
+			});
+			try {
+				const result = await adapter.search({ text: "release", limit: 1 });
+				expect(result.mode).toBe("semantic");
+				expect(result.records.map((record) => record.id)).toEqual([expected]);
+			} finally {
+				await adapter.close();
+			}
+		}
+	} finally {
+		clock.mockRestore();
+	}
 });
 
 it("filters residual points, recovers an interrupted sync, and repairs drift and deletion", async () => {

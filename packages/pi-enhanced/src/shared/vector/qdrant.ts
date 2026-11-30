@@ -1,6 +1,7 @@
 import { Agent, request } from "node:http";
 
-const loopbackAgent = new Agent({ keepAlive: true, maxSockets: 16 });
+// A cold embedding can outlast Qdrant's idle timeout. Release idle loopback sockets between calls.
+const loopbackAgent = new Agent({ keepAlive: false, maxSockets: 16 });
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 export const QDRANT_BATCH_LIMIT = 128;

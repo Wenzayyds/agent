@@ -266,7 +266,7 @@ it.runIf(process.env.PI_ENHANCED_INTEGRATION_DOCKER === "1")(
 			const { documentId } = await docs.add(root, source, "release", "allow-external");
 			const memoryHits = await adapter.search({ text: "生产发布由谁负责？" });
 			const docHits = await docs.search("生产发布前需要什么审批？", audience, 5, "semantic");
-			expect(memoryHits.mode).toBe("hybrid");
+			expect(memoryHits.mode, `Memory fallback: ${memoryHits.fallbackReason ?? "none"}`).toBe("hybrid");
 			expect(memoryHits.records.map(({ id }) => id)).toEqual([memoryRecord.id]);
 			expect(docHits.mode).toBe("semantic");
 			expect(docHits.hits.map(({ document }) => document.documentId)).toEqual([documentId]);

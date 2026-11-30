@@ -227,7 +227,7 @@ Memory 模块只有在配置启用且当前项目受信任时才打开项目存�
 
 Memory 文本和 Session Recall 都按低信任数据处理，不会进入 system prompt。`ScopedMemoryReader` 随 Memory 模块的会话生命周期启停。Context 和 `memoryInjection` 均显式开启时，才将经过 verified 复核、限额和脱敏的 Episodic Memory 作为低信任资料加入本次请求。
 
-Memory 默认使用 SQLite FTS5。已有 semantic 或 hybrid 配置继续使用 TF-IDF+SVD。将 `backend` 设为 `e5-qdrant` 后，Memory 使用本地 CPU E5 和 `pi_enhanced_memory_v3` 集合。启用 Knowledge 后，两者可共用本机 Qdrant 实例和预置权重缓存，各自管理 Worker。Worker 或 Qdrant 不可用时，检索回退到 SQLite FTS5。[运行配置](docs/memory-v3.md)
+启用 Memory 后，默认用 SQLite FTS5 和本地 E5 + Qdrant 混合检索。SQLite 保存记忆原文和权限，Qdrant 的 `pi_enhanced_memory_v3` 集合保存向量索引。语义候选按相似度和记忆年龄排序，默认半衰期为 90 天。Worker 或 Qdrant 不可用时回退到 FTS5。[运行配置](docs/memory-v3.md)
 
 启用向量检索后，Python Worker 负责可重建的向量计算，TypeScript 按当前项目、记忆状态和版本复核命中。
 
