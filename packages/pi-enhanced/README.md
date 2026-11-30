@@ -438,6 +438,28 @@ Pi Package 也允许在 `settings.json` 的 package 资源筛选中排除某个�
 pi --extension ./packages/pi-enhanced/extensions/mcp-policy.ts
 ```
 
+### 调试时回看 Agent 的执行过程
+
+在仓库根目录启动 Pi，给平时的启动命令加上调试扩展：
+
+```bash
+pi --extension ./packages/pi-enhanced/scripts/debug-trace.ts
+```
+
+扩展会请 Agent 在调用工具前公开说明本轮目的和已观察到的依据。每次工具调用都记录开始、结束、调用 ID、错误标记和执行耗时（如有）。`run_tests` 另记退出码和通过、失败数，`enhanced_memory_search` 另记检索方式、命中数和回退原因。每轮还保存原始消息和工具结果的条目 ID，方便回查具体断言或错误输出。Agent 省略操作说明时，该字段留空。
+
+在交互界面输入 `/session` 查看会话文件路径。将路径填入下方命令，可以按时间顺序查看该会话的调试条目：
+
+```powershell
+$sessionFile = '实际会话文件路径.jsonl'
+Get-Content -LiteralPath $sessionFile -Encoding utf8 |
+  ForEach-Object { $_ | ConvertFrom-Json } |
+  Where-Object customType -eq 'enhanced-debug-trace' |
+  ForEach-Object { $_ | Select-Object timestamp,data | ConvertTo-Json -Compress -Depth 6 }
+```
+
+调试条目只摘录经过脱敏和限长的公开操作说明，以及结构化的执行结果。原生会话文件可能包含原始提示、工具参数与输出。需要事后回查时，请使用会保存到磁盘的会话。
+
 ## Docker 文件工具沙箱
 
 Sandbox Extension 默认关闭。它只供受控临时项目使用，把 Pi 的 `read/grep/find/ls/write/edit` 同名工具替换为无网 Docker Worker；模型和 Agent Loop 仍在宿主运行。不要把真实仓库、HOME、SSH、凭据目录或 Docker Socket 挂入容器。

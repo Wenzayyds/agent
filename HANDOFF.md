@@ -212,3 +212,5 @@ V4 发布前补充同一服务的角色模型配置。`multiAgent.code`、`multi
 ## 开发与 PR 目标分支
 
 后续 Pi Enhanced 开发以最新的 `origin/pi-agent` 为基线。在独立工作树创建功能分支，PR 的目标分支统一选择 `pi-agent`。`main` 的历史合并仅用于追溯。
+
+后续调试 Pi Agent 时，在原启动命令后加 `--extension ./packages/pi-enhanced/scripts/debug-trace.ts`，并保留会话文件。复盘可按调用 ID 对照公开操作说明、工具结果和原始断言。日志查看命令见 [Package README](packages/pi-enhanced/README.md#调试时回看-agent-的执行过程)。

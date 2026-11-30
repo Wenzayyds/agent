@@ -4,6 +4,7 @@
 		"benchmarks/real-agent/**/*.ts",
 		"benchmarks/knowledge/flash-comparison.ts",
 		"scripts/ci/test-manifest.ts",
+		"tests/integration/debug-trace.test.ts",
 		"tests/unit/batch-j-policy-audit.test.ts",
 		"tests/e2e/batch-j-runner.test.ts",
 		"tests/e2e/docker-verifier.test.ts",
