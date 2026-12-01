@@ -293,7 +293,7 @@ function nextStepMessage(snapshot: TaskSnapshot): string {
 	return "Current plan: " + position + ". " + next;
 }
 
-export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime | undefined) {
+export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime | undefined, planReflection = true) {
 	let reply: { session: string; leaf: string; toolId: string } | undefined;
 	let run: { session: string; taskId?: string; reviewing: boolean } | undefined;
 	let sentRevision = "";
@@ -327,6 +327,7 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 		run = undefined;
 		const runtime = available();
 		if (
+			!planReflection ||
 			event.messageType !== "user" ||
 			!runtime ||
 			!ctx.isProjectTrusted() ||
@@ -335,6 +336,7 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 			return;
 		run = { session: ctx.sessionManager.getSessionId(), reviewing: false };
 		const targets = runtime.service?.pytestSource?.()?.targets ?? [];
+		if (targets.length === 0 || !pi.getActiveTools().includes("run_tests")) return;
 		return {
 			systemPrompt: [
 				event.systemPrompt,

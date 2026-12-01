@@ -275,8 +275,12 @@ export async function executeAgent(context: RunnerContext, prepared: PreparedAge
 	if (switches.memory) extensionArgs.push("--extension", join(packageRoot, "extensions", "memory.ts"));
 	if (switches.context) extensionArgs.push("--extension", join(here, "context-probe.ts"));
 	if (batchL) extensionArgs.push("--extension", join(here, "batch-l-tools.ts"));
-	else if (switches.task) extensionArgs.push("--extension", context.recoveryPhase
-		? join(here, "recovery-task.ts") : join(packageRoot, "extensions", "task-manager.ts"));
+	else if (switches.task) {
+		const legacySwe = task.swebench && !(swe && "taskMode" in swe.configuration);
+		const taskExtension = context.recoveryPhase ? join(here, "recovery-task.ts")
+			: legacySwe ? join(here, "swe-legacy-task.ts") : join(packageRoot, "extensions", "task-manager.ts");
+		extensionArgs.push("--extension", taskExtension);
+	}
 	if (task.swebench) extensionArgs.push("--extension", join(here, "swe-tools.ts"));
 	const started = performance.now();
 	let gatewayStatus: BudgetGatewayStatus;

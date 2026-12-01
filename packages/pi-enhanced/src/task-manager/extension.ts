@@ -21,6 +21,7 @@ import { ownsModelPlan, progressLedger, registerTaskV2, TASK_V2_TOOL } from "./v
 export interface TaskManagerExtensionOptions {
 	agentDir?: string;
 	initialBinding?: { taskId: string; stepId: string };
+	planReflection?: boolean;
 }
 export function createTaskManagerExtension(options: TaskManagerExtensionOptions = {}): (pi: ExtensionAPI) => void {
 	return (pi) => registerTaskManagerExtension(pi, options);
@@ -122,7 +123,7 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 			}
 		}
 	});
-	registerV2 = registerTaskV2(pi, () => runtime);
+	registerV2 = registerTaskV2(pi, () => runtime, options.planReflection);
 	pi.on("agent_settled", (event, ctx) => {
 		const current = runtime;
 		const service = current?.service;

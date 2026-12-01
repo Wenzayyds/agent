@@ -32,8 +32,11 @@ it.skipIf(!verifiedMirrors || !dockerImageAvailable()).each(verifiedSuite.instan
 		const source = execFileSync("git", ["-C", task.mirror, "show", baseCommit + ":" + path], { encoding: "utf8" });
 		const line = source.split(/\r?\n/u).find((text) => text.length > 12 && source.split(text).length === 2)!;
 		const dir = mkdtempSync(join(tmpdir(), "pi-verified-"));
+		const systemPrompts: string[] = [];
 		try {
 			for (const mode of verifiedSuite.modes) {
+				let editSent = false;
+				let reviewSeen = false;
 				const provider = await startStubProvider((body, response) => {
 					const messages = body.messages as Array<{ role: string; content: unknown }>;
 					const user = messages.find((message) => message.role === "user")?.content;
@@ -41,8 +44,16 @@ it.skipIf(!verifiedMirrors || !dockerImageAvailable()).each(verifiedSuite.instan
 					const tools = (body.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name);
 					expect(tools.includes("enhanced_task_plan_update")).toBe(mode === "v2");
 					response.writeHead(200, { "Content-Type": "text/event-stream" });
-					response.end(messages.some((message) => message.role === "tool") ? textSse("Done.", 100, 10) :
-						toolCallSse("edit", { path, edits: [{ oldText: line, newText: line + "\n# Verified transport test." }] }, 100, 10));
+					if (mode === "v2" && !messages.some((message) => message.role === "tool")) {
+						response.end(toolCallSse("enhanced_task_plan_update", { change: { action: "create", goal: "Verify transport",
+							steps: [{ id: "edit", title: "Change source", expectedOutcome: "Exported patch" }] } }, 100, 10));
+					} else if (!editSent) {
+						editSent = true;
+						response.end(toolCallSse("edit", { path, edits: [{ oldText: line, newText: line + "\n# Verified transport test." }] }, 100, 10));
+					} else {
+						reviewSeen ||= messages.some((message) => JSON.stringify(message.content)?.includes("Final review. Use the original user request"));
+						response.end(textSse("Done.", 100, 10));
+					}
 				});
 				try {
 					const batch = "swe_verified_stub_" + mode;
@@ -59,14 +70,19 @@ it.skipIf(!verifiedMirrors || !dockerImageAvailable()).each(verifiedSuite.instan
 					const code = await new Promise((done, reject) => { child.once("error", reject); child.once("close", done); });
 					expect(code, stderr).toBe(0);
 					const report = JSON.parse(readFileSync(join(dir, batch, "batch.json"), "utf8"));
+					const prompt = report.cells[0].result.fairness.inputAudit.canonicalSystemPromptSha256;
+					expect(prompt).toMatch(/^[a-f0-9]{64}$/u);
+					systemPrompts.push(prompt);
 					expect(report).toMatchObject({ stoppedReason: null, cells: [{ continuationReady: true,
 						result: { instanceId, taskMode: mode, repositoryCommit: baseCommit, patchExportStatus: "exported", resolved: null } }] });
 					const prediction = JSON.parse(readFileSync(join(dir, batch, batch + "_" + mode, "swebench", "predictions.jsonl"), "utf8"));
 					expect(prediction).toMatchObject({ instance_id: instanceId, model_patch: expect.stringContaining("Verified transport test.") });
+					expect(reviewSeen).toBe(mode === "v2");
 				} finally {
 					await close(provider.server);
 				}
 			}
+			expect(systemPrompts[1]).toBe(systemPrompts[0]);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
