@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifiedSuite } from "../../benchmarks/real-agent/swe-profile.ts";
 
 export interface DockerTestReport {
 	numTotalTests: number;
@@ -44,7 +45,11 @@ export function requireDockerEvidence(report: DockerTestReport): void {
 		["astropy__astropy-14365", "v2"],
 	];
 	if (
-		swe.length !== requiredSwe.length + 1 ||
+		swe.length !== requiredSwe.length + 1 + verifiedSuite.instances.length ||
+		verifiedSuite.instances.some(({ instanceId }) =>
+			swe.filter((test) => test.fullName === `exports independent OFF and V2 predictions for '${instanceId}' through the Verified CLI`
+				&& test.status === "passed").length !== 1
+		) ||
 		!swe.some((test) => test.fullName === "runs all five Flash OFF instances with distinct admission, fixed budgets and clean shutdown") ||
 		requiredSwe.some(
 			([id, mode]) =>

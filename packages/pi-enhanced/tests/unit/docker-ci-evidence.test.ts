@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { verifiedSuite } from "../../benchmarks/real-agent/swe-profile.ts";
 import { type DockerTestReport, requireDockerEvidence } from "../../scripts/ci/require-docker-evidence.ts";
 
 function report(): DockerTestReport {
@@ -65,7 +66,10 @@ function report(): DockerTestReport {
 					})).concat({
 						fullName: "runs all five Flash OFF instances with distinct admission, fixed budgets and clean shutdown",
 						status: "passed",
-					}),
+					}).concat(verifiedSuite.instances.map(({ instanceId }) => ({
+						fullName: `exports independent OFF and V2 predictions for '${instanceId}' through the Verified CLI`,
+						status: "passed",
+					}))),
 				},
 			]),
 	};
