@@ -313,7 +313,11 @@ export class LocalMemoryProvider {
 		);
 	}
 
-	async saveCandidate(input: StoredCandidateInput, validateSource?: () => void): Promise<MemoryRecord> {
+	async saveCandidate(
+		input: StoredCandidateInput,
+		validateSource?: () => void,
+		validateExisting?: (existing: MemoryRecord) => void,
+	): Promise<MemoryRecord> {
 		this.assertOpen();
 		const recordScope = input.scope ?? inferMemoryScope([input.source], input.metadata?.category ?? "other");
 		const type =
@@ -370,6 +374,7 @@ export class LocalMemoryProvider {
 						scopeId,
 						input.data?.taskId ?? null,
 					) as { id: string; content_hash: string; data_json: string } | undefined;
+				if (existing && validateExisting) validateExisting(this.getCurrent(existing.id)!);
 				if (existing && dream) {
 					throw new MemoryError("MEMORY_CONTENT_CONFLICT", "A separate record already owns this task summary");
 				}

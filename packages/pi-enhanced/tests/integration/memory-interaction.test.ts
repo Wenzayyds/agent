@@ -138,9 +138,12 @@ describe("P2-6 Memory commands and read-only model tool", () => {
 		const { harness, fixture, service } = await setupReady();
 		fixture.selects.push("decision");
 		fixture.inputs.push("Show test failures first", "user:preference");
+		fixture.confirms.push(true);
 		await invoke(harness, "enhanced-memory-save", "preference");
 		const saved = (await service.list({ categories: ["preference"] }))[0];
 		expect(saved?.content).toBe("Show test failures first");
+		expect(saved?.status).toBe("verified");
+		expect(saved?.verifications[0]?.type).toBe("user_confirmed");
 		const path = join(harness.tempDir, "fixture facts.txt");
 		const content = "Fixture uses an explicit mode";
 		writeFileSync(path, content);
@@ -154,6 +157,24 @@ describe("P2-6 Memory commands and read-only model tool", () => {
 		fixture.confirms.push(true);
 		await invoke(harness, "enhanced-memory-reflect", fact.id);
 		expect((await service.get(fact.id))?.status).toBe("stale");
+	});
+
+	it("saves a structured preference after one confirmation and writes nothing when cancelled", async () => {
+		const { harness, fixture, service } = await setupReady();
+		for (const confirm of [false, true, true]) {
+			fixture.selects.push("decision");
+			fixture.inputs.push("Show a short summary", "user", "summary", "short");
+			fixture.confirms.push(confirm);
+			await invoke(harness, "enhanced-memory-save", "--type preference");
+			expect(fixture.confirms).toEqual([]);
+			const rows = await service.list({ categories: ["preference"] });
+			expect(rows).toHaveLength(confirm ? 1 : 0);
+			if (confirm) {
+				const [entry] = await service.search({ text: "", preferenceKey: "summary" });
+				expect(entry?.data?.value).toBe("short");
+				expect(entry?.verifications).toHaveLength(1);
+			}
+		}
 	});
 
 	it("runs save, confirm, search, review, Recall, and Core operations through existing services", async () => {

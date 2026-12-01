@@ -1,6 +1,7 @@
 import { Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { registerMemoryContextPolicy } from "../context/request-policy.ts";
+import { KNOWLEDGE_READ, knowledgeResultReferences } from "../knowledge/tools.ts";
 import { currentScopedTaskReader } from "../task-manager/reader.ts";
 import {
 	CORE_MEMORY_NAMES,
@@ -19,6 +20,7 @@ import {
 	type MemoryStatus,
 	matchesMemoryQuery,
 	memoryTypeOf,
+	type NewMemoryInput,
 	restrictMemoryVisibility,
 	type ScopedSearchQuery,
 	type SessionRecallMode,
@@ -35,6 +37,7 @@ const COMMAND_RESULT_CHARACTERS = 12_000;
 const TOOL_RESULT_CHARACTERS = 24_000;
 const RECORD_CONTENT_CHARACTERS = 2_000;
 const TOOL_MAX_RESULTS = 10;
+export const SAVE_FACT_TOOL = "enhanced_memory_save_fact";
 const INTERACTION_COMMANDS = [
 	"enhanced-memory-search",
 	"enhanced-memory-recall",
@@ -453,7 +456,7 @@ function registerRecallCommand(pi: ExtensionAPI, getRuntime: RuntimeGetter): voi
 
 function registerSaveCommand(pi: ExtensionAPI, getRuntime: RuntimeGetter): void {
 	pi.registerCommand("enhanced-memory-save", {
-		description: "Interactively save a candidate Episodic Memory with a user source",
+		description: "Save a user preference after one confirmation, or propose another project memory for review",
 		handler: async (args, ctx) => {
 			const classification = args.trim();
 			const requestedType = MEMORY_TYPES.find((type) => classification === `--type ${type}`);
@@ -494,7 +497,7 @@ function registerSaveCommand(pi: ExtensionAPI, getRuntime: RuntimeGetter): void 
 					requestedType === "episodic"
 						? await ctx.ui.select("Episode outcome", ["success", "failure", "partial"])
 						: undefined;
-				const record = await service.saveCandidate({
+				const input: NewMemoryInput = {
 					kind: selected,
 					type: requestedType,
 					content,
@@ -515,7 +518,13 @@ function registerSaveCommand(pi: ExtensionAPI, getRuntime: RuntimeGetter): void 
 					...(outcome === "success" || outcome === "failure" || outcome === "partial"
 						? { data: { outcome } }
 						: {}),
-				});
+				};
+				if (classification === "preference" || requestedType === "preference") {
+					const record = await service.saveUserPreference(input, ctx, () => getRuntime() === runtime);
+					if (record) ctx.ui.notify(`项目偏好已生效：${record.id}`, "info");
+					return;
+				}
+				const record = await service.saveCandidate(input);
 				ctx.ui.notify(
 					`已保存 candidate：id=${record.id} revision=${record.revision}。需要人工确认后才会成为 verified。`,
 					"info",
@@ -678,6 +687,49 @@ function registerCoreCommand(pi: ExtensionAPI, getRuntime: RuntimeGetter): void 
 			} catch (error) {
 				notifyFailure(ctx, "Core Memory 操作失败", error);
 			}
+		},
+	});
+}
+
+export function registerSaveFactTool(pi: ExtensionAPI, getRuntime: RuntimeGetter, available: boolean): void {
+	pi.registerTool({
+		name: SAVE_FACT_TOOL,
+		label: "Remember Project Fact",
+		description:
+			"Save an already-read project document chunk verbatim when it states a durable project fact useful in future sessions. Use the chunk ID from enhanced_docs_read. User preferences and task conclusions are handled separately.",
+		exposure: available ? "direct" : "hidden",
+		defaultActive: available,
+		parameters: Type.Object({ chunkId: Type.String({ pattern: "^[a-f0-9]{64}$" }) }, { additionalProperties: false }),
+		async execute(_id, params, signal, _update, ctx) {
+			const { runtime, service } = readyService(getRuntime());
+			const sessionId = ctx.sessionManager.getSessionId();
+			const checkSession = () => {
+				if (
+					signal?.aborted ||
+					getRuntime() !== runtime ||
+					!ctx.isProjectTrusted() ||
+					ctx.sessionManager.getSessionId() !== sessionId ||
+					!pi.getActiveTools().includes(KNOWLEDGE_READ)
+				)
+					throw new Error("Project document access is unavailable");
+			};
+			checkSession();
+			if (Object.keys(params).length !== 1) throw new Error("Expected a document chunk ID");
+			for (const entry of ctx.sessionManager.getBranch().reverse()) {
+				if (entry.type !== "message") continue;
+				const message = entry.message;
+				if (message.role !== "toolResult" || message.toolName !== KNOWLEDGE_READ || message.isError) continue;
+				const [primary] =
+					knowledgeResultReferences({ toolName: KNOWLEDGE_READ, content: [], details: message.details }) ?? [];
+				if (primary?.chunkId !== params.chunkId || !primary.disclosure) continue;
+				const fact = await service.saveFactFromRead(primary.disclosure, () => {
+					checkSession();
+					if (!ctx.sessionManager.getBranch().some(({ id }) => id === entry.id))
+						throw new Error("The document read belongs to a different session branch");
+				});
+				return { content: [{ type: "text", text: `项目事实已保存：${fact.id}` }], details: { id: fact.id } };
+			}
+			throw new Error("Read this project document chunk in the current session branch first");
 		},
 	});
 }

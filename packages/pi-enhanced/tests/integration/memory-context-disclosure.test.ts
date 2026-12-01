@@ -1,7 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -204,8 +204,9 @@ async function withFixture(
 	maximumTextCharacters = 600,
 	deduplicateReads = false,
 	managedBudget = false,
+	extraTools: string[] = [],
 ) {
-	const fixture = await createFixture(extra, maximumTextCharacters, deduplicateReads, managedBudget);
+	const fixture = await createFixture(extra, maximumTextCharacters, deduplicateReads, managedBudget, extraTools);
 	try {
 		await fixture.importDocuments();
 		await body(fixture);
@@ -221,6 +222,7 @@ async function createFixture(
 	maximumTextCharacters = 600,
 	deduplicateReads = false,
 	managedBudget = false,
+	extraTools: string[] = [],
 ) {
 	const root = createKnowledgeTestRoot("pi-kh-");
 	const agentDir = join(root, "a");
@@ -252,7 +254,7 @@ async function createFixture(
 	const manager = SessionManager.create(root, join(root, "s"));
 	const { session, notes, audit, settingsManager } = await openSession(
 		root, managedBudget ? baseUrl.replace(/\/v1$/u, "") : baseUrl, manager, extra,
-		"openai-completions", true, [], undefined, managedBudget,
+		"openai-completions", true, extraTools, undefined, managedBudget,
 	);
 	const { projectId } = createProjectScope({ cwd: root, agentDir });
 	const filename = join(agentDir, "pi-enhanced", "knowledge", "projects", projectId, "knowledge.sqlite3");
@@ -313,6 +315,61 @@ async function createFixture(
 const MEMORY = "qa_revoked_memory_71d837e4";
 const SAFE_PAGE = "qa_independent_page_97e28";
 const MEMORY_TOOL = "enhanced_memory_search";
+
+it("remembers a project fact only from a successful document read and withholds it from HTTP after revocation", async () => {
+	await withFixture(async (f) => {
+		const tool = "enhanced_memory_save_fact";
+		expect(f.session.getAllTools().map(({ name }) => name)).toContain(tool);
+		const knowledge = new KnowledgeService({ projectId: f.projectId, filename: f.filename, mode: "lexical" });
+		try {
+			const { hits } = await knowledge.search("Rollout policy", { audience: "agent", corpusId: "ops" });
+			const hit = hits.find((item) => item.chunk.content.includes(REVOKED))!;
+			const params = { chunkId: hit.chunk.chunkId };
+			await f.lookup(KNOWLEDGE_SEARCH, SEARCH, "Found a reference.");
+			await f.lookup(tool, params, "No previous read.");
+			expect(f.session.messages.findLast((msg) => msg.role === "toolResult")).toMatchObject({ toolName: tool, isError: true });
+			await withMemory(f, async (m) => expect(await m.list({ kinds: ["fact"] })).toHaveLength(0));
+			await f.lookup(KNOWLEDGE_READ, params, "Read the source.");
+			await f.lookup(tool, params, "Saved the fact.");
+			expect(f.session.messages.findLast((msg) => msg.role === "toolResult")).toMatchObject({ toolName: tool, isError: false });
+			await f.lookup(tool, params, "Already saved.");
+			await withMemory(f, async (m) => {
+				const facts = await m.list({ kinds: ["fact"] });
+				expect(facts).toHaveLength(1);
+				expect(facts[0]).toMatchObject({ content: hit.chunk.content.trim(), status: "verified" });
+				expect(facts[0]!.verifications).toHaveLength(1);
+			});
+			const fresh = await openSession(f.root, f.baseUrl, SessionManager.create(f.root, join(f.root, "other-session")));
+			try {
+				const recall = async () => {
+					const start = f.provider.requests.length;
+					f.provider.replies.push(toolCallSse(MEMORY_TOOL, {query: "Rollout policy"}, start + 6, 1), textSse("Checked.", 8, 1));
+					await fresh.session.prompt("Consult project memory.");
+					const requests = f.provider.requests.slice(start);
+					expect(requests).toHaveLength(2);
+					return requests;
+				};
+				expect(markerBytes(await recall())).toBeGreaterThan(0);
+				const original = readFileSync(f.revokedPath);
+				writeFileSync(f.revokedPath, "The rollout policy has changed.");
+				expect(markerBytes(await recall())).toBe(0);
+				writeFileSync(f.revokedPath, original);
+				expect(markerBytes(await recall())).toBeGreaterThan(0);
+				await f.revokeExternally();
+				expect(markerBytes(await recall())).toBe(0);
+			} finally {
+				await fresh.session.extensionRunner.emit({type: "session_shutdown", reason: "quit"});
+				fresh.session.dispose();
+			}
+			const after = await f.lookup(MEMORY_TOOL, { query: "Rollout policy" }, "Source revoked.");
+			expect(markerBytes(after)).toBe(0);
+			expect(markerBytes(await f.lookup(tool, params, "Checked the grant."))).toBe(0);
+			expect(f.session.messages.findLast((msg) => msg.role === "toolResult")).toMatchObject({ toolName: tool, isError: true });
+		} finally {
+			await knowledge.close();
+		}
+	}, undefined, 600, false, false, ["enhanced_memory_save_fact"]);
+});
 
 function pageReference(requests: Buffer[]): string | undefined {
 	const wire = JSON.parse(requests.at(-1)!.toString("utf8")) as { messages: Array<{ role: string; content: string }> };

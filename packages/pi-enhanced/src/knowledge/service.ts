@@ -9,7 +9,7 @@ import {
 	KnowledgeDocumentError,
 } from "./contracts.ts";
 import { documentIdentity, type PreparedDocument, prepareDocumentBytes } from "./ingestion.ts";
-import { readDocumentSource } from "./sources.ts";
+import { readDocumentSource, registeredSourceHash } from "./sources.ts";
 import {
 	type DocumentRow,
 	DocumentStore,
@@ -277,6 +277,21 @@ export class KnowledgeService {
 		}
 		adjacent.sort((a, b) => a.chunk.chunkIndex - b.chunk.chunkIndex);
 		return { match, adjacent };
+	}
+
+	currentFactChunk(documentId: string, revision: number, chunkId: string) {
+		const { match } = this.read(chunkId, { audience: "agent", documentId });
+		const registration = this.required(documentId);
+		if (
+			registration.policy !== "allow-external" ||
+			registration.active !== revision ||
+			registration.desired !== null ||
+			match.chunk.documentVersion !== revision ||
+			documentHash(match.chunk.content) !== match.chunk.contentHash ||
+			match.document.contentHash !== registeredSourceHash(registration.root, registration.source)
+		)
+			throw new KnowledgeDocumentError("source-changed");
+		return this.read(chunkId, { audience: "agent", documentId }).match;
 	}
 
 	admitDisclosure(documentIds: readonly string[], check: () => boolean): boolean {

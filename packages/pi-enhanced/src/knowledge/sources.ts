@@ -1,4 +1,5 @@
-import { constants, type Stats } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type Stats } from "node:fs";
 import { lstat, open, opendir, realpath } from "node:fs/promises";
 import { extname, isAbsolute, join, relative, resolve } from "node:path";
 import { type DocumentMimeType, KnowledgeDocumentError } from "./contracts.ts";
@@ -166,6 +167,42 @@ export async function readDocumentSource(
 
 function sameIdentity(left: Stats, right: Stats): boolean {
 	return left.dev === right.dev && left.ino === right.ino;
+}
+
+/** Memory's synchronous disclosure check uses only the source already registered by the host. */
+export function registeredSourceHash(root: string, source: string): string {
+	const path = resolve(root, ...pathParts(source));
+	const inspect = () => {
+		if (!isAbsolute(root) || relative(path, realpathSync.native(path)))
+			throw new KnowledgeDocumentError("invalid-path");
+		const stat = lstatSync(path);
+		if (!stat.isFile() || stat.nlink !== 1 || stat.size > MAX_DOCUMENT_BYTES)
+			throw new KnowledgeDocumentError("invalid-path");
+		return stat;
+	};
+	const before = inspect();
+	const fd = openSync(
+		path,
+		constants.O_RDONLY | (process.platform === "win32" ? 0 : constants.O_NOFOLLOW | constants.O_NONBLOCK),
+	);
+	try {
+		if (!sameSnapshot(before, fstatSync(fd)) || !sameSnapshot(before, inspect()))
+			throw new KnowledgeDocumentError("source-changed");
+		const hash = createHash("sha256");
+		const buffer = Buffer.allocUnsafe(64 * 1024);
+		let offset = 0;
+		while (offset < before.size) {
+			const count = readSync(fd, buffer, 0, Math.min(before.size - offset, buffer.length), offset);
+			if (!count) throw new KnowledgeDocumentError("source-changed");
+			hash.update(buffer.subarray(0, count));
+			offset += count;
+		}
+		if (!sameSnapshot(before, fstatSync(fd)) || !sameSnapshot(before, inspect()))
+			throw new KnowledgeDocumentError("source-changed");
+		return hash.digest("hex");
+	} finally {
+		closeSync(fd);
+	}
 }
 
 function sameSnapshot(left: Stats, right: Stats): boolean {

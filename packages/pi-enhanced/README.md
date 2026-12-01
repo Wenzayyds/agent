@@ -218,12 +218,14 @@ Memory 模块只有在配置启用且当前项目受信任时才打开项目存�
 
 - `/enhanced-memory-search <query>` 查询当前范围内已验证且有效的记忆。
 - `/enhanced-memory-recall [raw|projection] <query>`：查询当前 Session 活动分支；
-- `/enhanced-memory-save`、`/enhanced-memory-confirm`、`/enhanced-memory-review`：通过真实 UI 保存 candidate、确认和审查；
+- `/enhanced-memory-save preference` 保存本项目的个人偏好。核对正文并确认一次后即生效。需要按键检索时，用 `/enhanced-memory-save --type preference` 填写键和值。
+- `/enhanced-memory-save` 可保存其他类型的候选记忆，之后用 `/enhanced-memory-confirm` 确认，或用 `/enhanced-memory-review` 审查。Task Manager 和 Auto Dream 提出的经验仍需审批。
 - `/enhanced-memory-core <get|create|update|delete> <project|architecture|decisions>`：管理三个固定 Core 文档；
 - `/enhanced-memory-list`、`/enhanced-memory-inspect`、`/enhanced-memory-doctor`：查看治理元数据和只读诊断；
 - `/enhanced-memory-maintain dry-run|show|apply`：生成/查看维护提案，apply 要求真实用户确认和 revision 复核；
 - `/enhanced-memory-archive`、`/enhanced-memory-restore`、`/enhanced-memory-delete`：可逆归档、恢复和二次确认的单条删除；
-- `enhanced_memory_search`：模型唯一可调用的 Memory 工具，只读 verified，不接受 projectId、状态或路径参数。
+- `enhanced_memory_search` 供模型检索当前范围内已验证的记忆。
+- 同时启用 Knowledge 和 Memory 后，Agent 可用 `enhanced_memory_save_fact` 保存本项目已授权文档中的事实。例如，Agent 通过 `enhanced_docs_read` 读到项目约定的测试命令后，可以选择保存该片段。工具只接收当前会话分支读过的片段 ID，宿主核对文档版本、文件散列和访问权限后保存原文。同项目后续会话可检索；来源变更、撤权或移除后，该事实停止提供给模型。
 
 Memory 文本和 Session Recall 都按低信任数据处理，不会进入 system prompt。`ScopedMemoryReader` 随 Memory 模块的会话生命周期启停。Context 和 `memoryInjection` 均显式开启时，才将经过 verified 复核、限额和脱敏的 Episodic Memory 作为低信任资料加入本次请求。
 

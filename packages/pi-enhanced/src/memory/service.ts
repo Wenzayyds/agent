@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { KnowledgeService } from "../knowledge/service.ts";
+import type { DocumentDisclosure } from "../knowledge/tools.ts";
 import {
 	CORE_MEMORY_NAMES,
 	type CoreMemoryDocument,
@@ -59,6 +61,8 @@ const MAX_TAGS = 12;
 const MAX_TAG_LENGTH = 64;
 const MAX_CONDITION_LENGTH = 96;
 const MAX_SUBJECT_KEY_LENGTH = 200;
+const KNOWLEDGE_PREFIX = "knowledge-chunk:";
+const KNOWLEDGE_SOURCE = /^knowledge-chunk:([a-f0-9]{64}):([1-9]\d*):([a-f0-9]{64})$/u;
 
 const SECRET_PATTERNS = [
 	/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/u,
@@ -88,10 +92,12 @@ export class MemoryService {
 	readonly vectorOutbox: LocalMemoryProvider["vectorOutbox"];
 	private readonly provider: LocalMemoryProvider;
 	private readonly coreMemory: CoreMemoryStore;
+	private readonly knowledge?: () => KnowledgeService | undefined;
 	private closed = false;
 
-	constructor(scope: ProjectScope, provider: LocalMemoryProvider) {
+	constructor(scope: ProjectScope, provider: LocalMemoryProvider, knowledge?: () => KnowledgeService | undefined) {
 		this.scope = scope;
+		this.knowledge = knowledge;
 		this.provider = provider;
 		this.vectorOutbox = provider.vectorOutbox;
 		this.coreMemory = new CoreMemoryStore(scope);
@@ -104,13 +110,146 @@ export class MemoryService {
 
 	async saveCandidate(input: NewMemoryInput): Promise<MemoryRecord> {
 		if (parseTaskDreamSource(input.source?.ref ?? "")) throw validationError("Reserved Task Dream source");
+		if (input.source?.ref?.trim().startsWith(KNOWLEDGE_PREFIX)) throw validationError("Reserved document source");
 		return this.saveCandidateRecord(input);
+	}
+
+	async saveUserPreference(
+		input: NewMemoryInput,
+		ctx: ExtensionCommandContext,
+		isCurrent: () => boolean,
+	): Promise<MemoryRecord | undefined> {
+		if (!ctx.hasUI) throw validationError("Interactive user confirmation is unavailable");
+		if (
+			input.source.type !== "user" ||
+			input.metadata?.category !== "preference" ||
+			(input.type !== undefined && input.type !== "preference") ||
+			parseTaskDreamSource(input.source.ref.trim()) ||
+			input.source.ref.trim().startsWith(KNOWLEDGE_PREFIX)
+		)
+			throw validationError("Expected an explicit user preference");
+		const sessionId = ctx.sessionManager.getSessionId();
+		const checkSession = () => {
+			if (!isCurrent() || !ctx.isProjectTrusted() || ctx.sessionManager.getSessionId() !== sessionId)
+				throw new MemoryError("MEMORY_RUNTIME_CLOSED", "Project or session changed");
+		};
+		checkSession();
+		const key = input.metadata.subjectKey?.trim();
+		const value = typeof input.data?.value === "string" ? input.data.value.trim() : input.data?.value;
+		const content = validateContent(input.content);
+		const detail = key ? `\n${key} = ${value}` : "";
+		if (
+			!(await ctx.ui.confirm(
+				"保存项目偏好",
+				`${content}${detail}\n来源：${input.source.ref}\n保存后将在本项目后续会话中生效。`,
+			))
+		)
+			return;
+		const checkPreference = (existing: MemoryRecord) => {
+			if (
+				existing.content !== content ||
+				existing.subjectKey !== key ||
+				existing.data?.value !== value ||
+				existing.lifecycle !== "active" ||
+				!["candidate", "verified"].includes(existing.status) ||
+				!existing.sources.every((source) => source.type === "user")
+			)
+				throw validationError("Existing preference requires review");
+		};
+		const current = await this.saveCandidateRecord(
+			{ ...input, scope: { kind: "project" } },
+			undefined,
+			checkSession,
+			checkPreference,
+		);
+		checkPreference(current);
+		if (
+			current.status === "verified" &&
+			current.verifications.some(
+				(item) => item.type === "user_confirmed" && item.verifiedContentRevision === current.contentRevision,
+			)
+		)
+			return current;
+		return this.confirmUserRecord(current, sessionId, checkSession);
+	}
+
+	async saveFactFromRead(proof: DocumentDisclosure, checkSession: () => void): Promise<MemoryRecord> {
+		const ref = `${KNOWLEDGE_PREFIX}${proof.documentId}:${proof.revision}:${proof.chunkId}`;
+		const read = () => {
+			checkSession();
+			const match = this.readKnowledgeSource(ref);
+			if (!match || match.document.corpusId !== proof.corpusId)
+				throw validationError("Document evidence is unavailable");
+			return match;
+		};
+		const match = read();
+		const content = match.chunk.content.trim();
+		const commit = match.document.contentHash;
+		const check = () => {
+			const current = read();
+			if (current.document.contentHash !== commit || current.chunk.content.trim() !== content)
+				throw validationError("Document evidence changed");
+			this.provider.checkSubjectCoverage(undefined);
+		};
+		const checkRecord = (existing: MemoryRecord) => {
+			if (
+				existing.lifecycle !== "active" ||
+				!["verified", "candidate"].includes(existing.status) ||
+				existing.content !== content ||
+				existing.sources.length !== 1 ||
+				existing.sources[0]?.ref !== ref ||
+				existing.sources[0]?.commit !== commit
+			)
+				throw validationError("Existing memory has different evidence or requires review");
+		};
+		const record = await this.saveCandidateRecord(
+			{
+				type: "semantic",
+				kind: "fact",
+				scope: { kind: "project" },
+				content,
+				source: { type: "file", ref, commit },
+			},
+			undefined,
+			check,
+			checkRecord,
+		);
+		checkRecord(record);
+		if (record.status === "verified") return record;
+		const now = Date.now();
+		return this.provider.setStatus({
+			id: record.id,
+			status: "verified",
+			expectedRevision: record.revision,
+			now,
+			validateSource: check,
+			verification: {
+				id: randomUUID(),
+				type: "file_observed",
+				evidenceRef: ref,
+				evidenceVersion: commit,
+				verifiedAt: now,
+			},
+		});
+	}
+
+	private readKnowledgeSource(ref: string) {
+		const parsed = KNOWLEDGE_SOURCE.exec(ref);
+		try {
+			const knowledge = this.knowledge?.();
+			if (parsed && knowledge?.projectId === this.scope.projectId)
+				return knowledge.currentFactChunk(parsed[1]!, Number(parsed[2]), parsed[3]!);
+		} catch {
+			// A disabled store, changed source or withdrawn grant makes this proof unavailable.
+		}
+		return undefined;
 	}
 
 	private async saveCandidateRecord(
 		input: NewMemoryInput,
 		derivation?: { id: string; revision: number; reason: string },
 		validateSource?: () => void,
+		validateExisting?: (record: MemoryRecord) => void,
 	): Promise<MemoryRecord> {
 		this.assertOpen();
 		if (!MEMORY_KINDS.includes(input.kind)) throw validationError("Unsupported memory kind");
@@ -157,6 +296,7 @@ export class MemoryService {
 				metadata,
 			},
 			validateSource,
+			validateExisting,
 		);
 	}
 
@@ -352,6 +492,8 @@ export class MemoryService {
 		const current = await this.require(memoryId);
 		if (current.revision !== expectedRevision) throw revisionConflict();
 		if (dreamOrigins(current).length) throw validationError("Task Dream content is fixed to its source revision");
+		if (current.sources.some(({ ref }) => ref.startsWith(KNOWLEDGE_PREFIX)))
+			throw validationError("Document facts are fixed to the cited source");
 		const validated = validateContent(content);
 		const normalized = normalizeMemoryText(validated);
 		const type = current.type ?? inferMemoryType(current.kind, current.category);
@@ -366,7 +508,12 @@ export class MemoryService {
 		)
 			return current;
 		const source = change?.source ?? current.sources[0];
-		if (!source || !MEMORY_SOURCE_TYPES.includes(source.type) || parseTaskDreamSource(source.ref))
+		if (
+			!source ||
+			!MEMORY_SOURCE_TYPES.includes(source.type) ||
+			parseTaskDreamSource(source.ref) ||
+			source.ref.trim().startsWith(KNOWLEDGE_PREFIX)
+		)
 			throw validationError("A revision requires a traceable source");
 		const reason = change
 			? validateContent(validateText(change.reason, "Change reason", 500))
@@ -624,10 +771,16 @@ export class MemoryService {
 			throw validationError("User confirmation failed");
 		}
 		if (!confirmed) throw validationError("User did not confirm the memory");
+		return this.confirmUserRecord(current, ctx.sessionManager.getSessionId());
+	}
 
+	private confirmUserRecord(current: MemoryRecord, sessionId: string, checkSession?: () => void) {
+		if (current.sources.some(({ ref }) => ref.startsWith(KNOWLEDGE_PREFIX)))
+			throw validationError("Document facts require current source verification");
 		return this.provider.setStatus({
-			id: memoryId,
+			id: current.id,
 			validateSource: () => {
+				checkSession?.();
 				if (!this.hasCurrentDreamEvidence(current))
 					throw validationError("Task Dream source changed or is no longer available");
 				if (!dreamOrigins(current).length && current.scope?.kind === "task") {
@@ -641,11 +794,11 @@ export class MemoryService {
 			verification: {
 				id: randomUUID(),
 				type: "user_confirmed",
-				evidenceRef: `session:${ctx.sessionManager.getSessionId()}`,
+				evidenceRef: `session:${sessionId}`,
 				evidenceVersion: current.contentHash,
 				verifiedAt: Date.now(),
 			},
-			expectedRevision,
+			expectedRevision: current.revision,
 			now: Date.now(),
 		});
 	}
@@ -660,6 +813,8 @@ export class MemoryService {
 			throw validationError(`Cannot verify a ${current.status} memory`);
 		}
 		if (dreamOrigins(current).length) throw validationError("Task Dream requires interactive approval");
+		if (current.sources.some(({ ref }) => ref.startsWith(KNOWLEDGE_PREFIX)))
+			throw validationError("Document facts require the original source");
 		const relativePath = validateText(evidence.relativePath, "Evidence path", MAX_SOURCE_REF_LENGTH);
 		const { pathFromRoot, fileContent, fileHash } = this.readEvidenceFile(relativePath);
 		const excerpt = validateText(evidence.exactExcerpt, "Evidence excerpt", MAX_CONTENT_LENGTH);
@@ -740,6 +895,21 @@ export class MemoryService {
 
 	private fileProofCurrent(record: MemoryRecord, strict = false): boolean {
 		const proof = record.verifications.filter((item) => item.verifiedContentRevision === record.contentRevision);
+		const origin = record.sources.find(({ ref }) => ref.startsWith(KNOWLEDGE_PREFIX));
+		if (origin) {
+			const match = this.readKnowledgeSource(origin.ref);
+			return (
+				!!match &&
+				match.chunk.content.trim() === record.content &&
+				origin.commit === match.document.contentHash &&
+				proof.some(
+					(item) =>
+						item.type === "file_observed" &&
+						item.evidenceRef === origin.ref &&
+						item.evidenceVersion === origin.commit,
+				)
+			);
+		}
 		if (!proof.length || !record.sources.length) {
 			if (strict) throw new MemoryError("MEMORY_REVIEW_REQUIRED", "待核验：缺少当前版本的验证证据");
 			return false;
@@ -765,6 +935,10 @@ export class MemoryService {
 	}
 
 	private observeFileProof(item: MemoryRecord["verifications"][number]) {
+		if (item.evidenceRef.startsWith(KNOWLEDGE_PREFIX)) {
+			const observedSha256 = this.readKnowledgeSource(item.evidenceRef)?.document.contentHash ?? null;
+			return { observedSha256, unchanged: observedSha256 === item.evidenceVersion };
+		}
 		const { fileHash: observedSha256 } = this.readEvidenceFile(item.evidenceRef);
 		return {
 			observedSha256,
@@ -940,10 +1114,13 @@ export class MemoryService {
 	}
 }
 
-export async function openMemoryService(scope: ProjectScope): Promise<MemoryService> {
+export async function openMemoryService(
+	scope: ProjectScope,
+	knowledge?: () => KnowledgeService | undefined,
+): Promise<MemoryService> {
 	const provider = await openLocalMemoryProvider(scope);
 	try {
-		return new MemoryService(scope, provider);
+		return new MemoryService(scope, provider, knowledge);
 	} catch (error) {
 		await provider.close();
 		throw error;

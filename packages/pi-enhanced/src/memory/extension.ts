@@ -1,10 +1,18 @@
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { registerMemoryContextPolicy } from "../context/request-policy.ts";
+import { sourceRegistry } from "../context/source-registry.ts";
+import { loadKnowledgeConfig } from "../knowledge/config.ts";
+import { KNOWLEDGE_READ } from "../knowledge/tools.ts";
 import { requestScopedTaskReader } from "../task-manager/reader.ts";
 import { registerMemoryCandidateWriterBroker } from "./candidate-writer.ts";
 import { loadMemoryConfig } from "./config.ts";
 import { MemoryError } from "./errors.ts";
-import { registerMemoryInteractions, setMemorySearchToolAvailability } from "./interaction.ts";
+import {
+	registerMemoryInteractions,
+	registerSaveFactTool,
+	SAVE_FACT_TOOL,
+	setMemorySearchToolAvailability,
+} from "./interaction.ts";
 import { registerScopedMemoryReaderBroker } from "./reader.ts";
 import type { MemoryRuntime, OpenMemoryBackend } from "./runtime.ts";
 import { startMemoryRuntime } from "./runtime.ts";
@@ -43,6 +51,7 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 	registerMemoryContextPolicy(pi);
 	let runtime: MemoryRuntime | undefined;
 	let interactionsRegistered = false;
+	let factToolRegistered = false;
 	let unsubscribeReaderBroker: (() => void) | undefined;
 	let unsubscribeCandidateWriter: (() => void) | undefined;
 
@@ -50,6 +59,7 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 		const previous = runtime;
 		runtime = undefined;
 		if (interactionsRegistered) setMemorySearchToolAvailability(pi, () => runtime, false);
+		if (factToolRegistered) registerSaveFactTool(pi, () => runtime, false);
 		unsubscribeReaderBroker?.();
 		unsubscribeReaderBroker = undefined;
 		unsubscribeCandidateWriter?.();
@@ -96,7 +106,14 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 				}
 				return { sessionId, conditions };
 			},
-			openBackend: options.openBackend ?? openMemoryService,
+			openBackend:
+				options.openBackend ??
+				((scope) =>
+					openMemoryService(scope, () =>
+						pi.getActiveTools().includes(KNOWLEDGE_READ)
+							? sourceRegistry.knowledge.get(ctx.sessionManager)?.()
+							: undefined,
+					)),
 		});
 		runtime = next;
 		if (next.state === "ready" && next.scope && next.reader) {
@@ -111,6 +128,14 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 				}
 			}
 			setMemorySearchToolAvailability(pi, () => runtime, true);
+			if (
+				loadKnowledgeConfig({ agentDir, cwd: ctx.cwd, projectTrusted: ctx.isProjectTrusted() }).state === "enabled"
+			) {
+				if (!factToolRegistered && pi.getAllTools().some((tool) => tool.name === SAVE_FACT_TOOL))
+					throw new Error(`Memory tool name is already registered: ${SAVE_FACT_TOOL}`);
+				registerSaveFactTool(pi, () => runtime, true);
+				factToolRegistered = true;
+			}
 			unsubscribeReaderBroker = registerScopedMemoryReaderBroker(pi.events, {
 				reader: next.reader,
 				scope: next.scope,
@@ -148,6 +173,7 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 		const current = runtime;
 		runtime = undefined;
 		if (interactionsRegistered) setMemorySearchToolAvailability(pi, () => runtime, false);
+		if (factToolRegistered) registerSaveFactTool(pi, () => runtime, false);
 		unsubscribeReaderBroker?.();
 		unsubscribeReaderBroker = undefined;
 		unsubscribeCandidateWriter?.();
