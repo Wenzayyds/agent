@@ -32,7 +32,7 @@
 		"test:sandbox": "vitest --run tests/unit/sandbox-protocol.test.ts tests/e2e/sandbox-agent-session.test.ts",
 		"check:pack": "node --experimental-strip-types scripts/ci/pack-leak-check.ts",
 		"data": "node --experimental-strip-types scripts/data-management.ts",
-		"evaluate:swe": "node --experimental-strip-types benchmarks/real-agent/run-controlled.ts --comparison-profile swe-task-v1"
+		"evaluate:swe": "node --experimental-strip-types benchmarks/real-agent/run-controlled.ts --verified-suite"
 	},
 	"keywords": [
 		"pi-package",

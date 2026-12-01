@@ -5,6 +5,7 @@ import type { TaskSnapshot, TaskStepInput } from "./contracts.ts";
 import { TaskError } from "./errors.ts";
 import { dependenciesComplete, normalizePlan } from "./plan.ts";
 import { observeWorkspace } from "./recovery.ts";
+import { advanceTestedStep, reviewEvidence } from "./reflection.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import type { TaskService } from "./service.ts";
 
@@ -21,6 +22,7 @@ const stepSchema = Type.Object(
 		id,
 		title: text,
 		expectedOutcome: text,
+		pytestTarget: Type.Optional(Type.String({ minLength: 1, maxLength: 240 })),
 		dependsOn: Type.Optional(Type.Array(id, { maxItems: MAX_STEPS })),
 	},
 	{ additionalProperties: false },
@@ -47,17 +49,30 @@ type Input = Static<typeof schema>;
 type Owner = { session: string; reply: string; branch: readonly string[] };
 const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
-function prepareSteps(steps: Static<typeof stepsSchema>, existing: readonly string[] = []): TaskStepInput[] {
+function prepareSteps(
+	service: TaskService,
+	steps: Static<typeof stepsSchema>,
+	existing: readonly string[] = [],
+): TaskStepInput[] {
 	if (steps.length < 1 || steps.length + existing.length > MAX_STEPS) throw new Error("TASK_V2_STEP_LIMIT");
 	const ids = new Map(steps.map((step) => [step.id, randomUUID()]));
 	if (ids.size !== steps.length || steps.some((s) => !/^[a-zA-Z0-9_-]{1,48}$/u.test(s.id) || existing.includes(s.id)))
 		throw new Error("TASK_V2_STEP_IDS_INVALID");
-	return steps.map((step) => ({
-		stepId: ids.get(step.id),
-		title: step.title,
-		expectedOutcome: step.expectedOutcome,
-		dependsOn: (step.dependsOn ?? []).map((dep) => ids.get(dep) ?? dep),
-	}));
+	const source = service.pytestSource?.();
+	return steps.map((step) => {
+		const target = step.pytestTarget;
+		const current = target && source?.targets?.includes(target) ? source.current(target) : undefined;
+		if (target && !current) throw new Error("TASK_V2_PYTEST_TARGET_UNAVAILABLE");
+		return {
+			stepId: ids.get(step.id),
+			title: step.title,
+			expectedOutcome: step.expectedOutcome,
+			dependsOn: (step.dependsOn ?? []).map((dep) => ids.get(dep) ?? dep),
+			...(target && current
+				? { validation: { kind: "pytest" as const, target, expectedSha256: current.testHash } }
+				: {}),
+		};
+	});
 }
 
 export function progressLedger(service: TaskService, snapshot: TaskSnapshot) {
@@ -184,7 +199,7 @@ export function updateModelPlan(service: TaskService, owner: Owner, input: Input
 	const type = input.action === "create" ? "v2_create" : input.action === "replan" ? "v2_replan" : "v2_advance";
 	const result = service.provider.mutateModelPlan(source, type, data, () => {
 		if (input.action === "create") {
-			const draft = service.create(input.goal, prepareSteps(input.steps), owner.session, anchor);
+			const draft = service.create(input.goal, prepareSteps(service, input.steps), owner.session, anchor);
 			const queued = service.transitionTask(draft.task.taskId, draft.task.revision, "queued", source);
 			const running = service.transitionTask(queued.task.taskId, queued.task.revision, "running", source);
 			const first = running.steps.find((s) => s.dependsOn.length === 0)!;
@@ -204,6 +219,7 @@ export function updateModelPlan(service: TaskService, owner: Owner, input: Input
 			if (progress.state !== "replan_requested") throw new Error("TASK_V2_REPLAN_NOT_REQUESTED");
 			const previous = current.steps.map((s) => ({ ...s }));
 			const appended = prepareSteps(
+				service,
 				input.steps,
 				previous.map((s) => s.stepId),
 			);
@@ -261,8 +277,25 @@ export function updateModelPlan(service: TaskService, owner: Owner, input: Input
 	return result;
 }
 
+function nextStepMessage(snapshot: TaskSnapshot): string {
+	const active = snapshot.steps.find((step) => step.status === "running" || step.status === "verifying");
+	const position = JSON.stringify({
+		taskId: snapshot.task.taskId,
+		revision: snapshot.task.revision,
+		steps: snapshot.steps.map((s) => ({ id: s.stepId, status: s.status })),
+	});
+	const next =
+		active?.validation?.kind === "pytest"
+			? "Continue the active step in the ordinary tool loop. Run run_tests with " +
+				JSON.stringify({ targets: [active.validation.target] }) +
+				" against the finished code. The host advances this step. Do not send another plan update."
+			: "Use the current step states and revision for further work.";
+	return "Current plan: " + position + ". " + next;
+}
+
 export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime | undefined) {
 	let reply: { session: string; leaf: string; toolId: string } | undefined;
+	let run: { session: string; taskId?: string; reviewing: boolean } | undefined;
 	let sentRevision = "";
 	const available = () => {
 		const runtime = getRuntime();
@@ -285,10 +318,109 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 	const reset = () => {
 		reply = undefined;
 		sentRevision = "";
+		run = undefined;
 	};
 	pi.on("session_tree", reset);
 	pi.on("session_start", reset);
 	pi.on("session_shutdown", reset);
+	pi.on("before_agent_start", (event, ctx) => {
+		run = undefined;
+		const runtime = available();
+		if (
+			event.messageType !== "user" ||
+			!runtime ||
+			!ctx.isProjectTrusted() ||
+			!pi.getActiveTools().includes(TASK_V2_TOOL)
+		)
+			return;
+		run = { session: ctx.sessionManager.getSessionId(), reviewing: false };
+		const targets = runtime.service?.pytestSource?.()?.targets ?? [];
+		return {
+			systemPrompt: [
+				event.systemPrompt,
+				"For a complex repair with multiple requirements, first create a short global plan with enhanced_task_plan_update. Simple requests need no plan.",
+				"Plan independently verifiable outcomes. For each testable outcome choose a matching pytestTarget. Use ordinary tools to implement it and run its specific target. The host alone advances tested steps; never send an advance call for them. One pytest invocation is attributed to the active step.",
+				"Approved pytest targets: " +
+					JSON.stringify(targets) +
+					". When execution is finished, the host will request one final review.",
+			].join("\n"),
+		};
+	});
+	pi.on("tool_call", (_event, ctx) => {
+		if (run?.reviewing && run.session === ctx.sessionManager.getSessionId()) {
+			ctx.abort();
+			return { block: true, reason: "The final review is read-only and allows one response." };
+		}
+	});
+	pi.on("agent_settled", () => {
+		run = undefined;
+	});
+	pi.on("turn_end", (event, ctx) => {
+		const service = available()?.service;
+		if (
+			!service ||
+			!run?.taskId ||
+			run.reviewing ||
+			!ctx.isProjectTrusted() ||
+			run.session !== ctx.sessionManager.getSessionId() ||
+			event.outcome !== "completed" ||
+			event.message.role !== "assistant" ||
+			!["toolUse", "stop"].includes(event.message.stopReason) ||
+			!ownsModelPlan(
+				service,
+				run.taskId,
+				run.session,
+				ctx.sessionManager.getBranch().map((e) => e.id),
+			)
+		)
+			return;
+		let snapshot = service.get(run.taskId);
+		if (!snapshot) return;
+		const binding = service.activeBinding;
+		const result = event.toolResults.findLast((r) => !r.isError && r.toolName === "run_tests");
+		let advanced: TaskSnapshot | undefined;
+		if (binding?.taskId === run.taskId && binding.sessionId === run.session && result) {
+			try {
+				advanced = advanceTestedStep(service, binding, result.toolCallId);
+			} catch (error) {
+				ctx.ui.notify(error instanceof Error ? error.message : "Task step verification failed", "warning");
+			}
+		}
+		snapshot = advanced ?? snapshot;
+		if (!snapshot.steps.every((s) => s.status === "completed") && event.message.stopReason !== "stop") {
+			if (advanced?.steps.some((s) => s.status === "running"))
+				return {
+					entries: [
+						{
+							type: "custom_message",
+							customType: "enhanced-task-step",
+							content: nextStepMessage(advanced),
+							display: true,
+						},
+					],
+				};
+			return;
+		}
+		if (event.context.pendingMessages.length) return;
+		run.reviewing = true;
+		const evidence = reviewEvidence(service, snapshot);
+		return {
+			continue: true,
+			entries: [
+				{
+					type: "custom_message",
+					customType: "enhanced-task-reflection",
+					display: true,
+					details: { taskId: run.taskId, ...evidence },
+					content: [
+						"Final review. Use the original user request, recorded plan, actual edits and pytest results already in this conversation.",
+						"Give the user a final answer in their language. Compare each requirement with the concrete change and observed tests. Identify omissions, stale or missing checks and remaining limitations. Distinguish observed passes from untested inferences. Do not call tools.",
+						"Host evidence (step ordinals start at zero): " + JSON.stringify(evidence),
+					].join("\n"),
+				},
+			],
+		};
+	});
 	pi.on("tool_execution_end", (_event, ctx) => {
 		const service = available()?.service;
 		const binding = service?.activeBinding;
@@ -344,7 +476,20 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 					throw new TaskError("TASK_RUNTIME_UNAVAILABLE", "Task plan write not authorized");
 				const entry = reply.leaf;
 				reply = undefined;
-				const snapshot = updateModelPlan(service, { session, reply: entry, branch }, input.change);
+				if (run?.taskId && input.change.action === "create") throw new Error("TASK_V2_PLAN_ALREADY_ACTIVE");
+				const change = input.change;
+				// Reject a stale write, but give its owner a way forward without guessing revisions.
+				if (
+					change.action !== "create" &&
+					run?.taskId === change.taskId &&
+					ownsModelPlan(service, change.taskId, session, branch)
+				) {
+					const current = service.get(change.taskId);
+					if (current && current.task.revision !== change.revision)
+						throw new Error("TASK_V2_SCOPE_OR_REVISION_INVALID. " + nextStepMessage(current));
+				}
+				const snapshot = updateModelPlan(service, { session, reply: entry, branch }, change);
+				if (run?.session === session) run.taskId = snapshot.task.taskId;
 				const progress = progressLedger(service, snapshot);
 				return {
 					content: [

@@ -28,7 +28,15 @@ import { assertFrozenDispatch } from "./swe-frozen-batch.ts";
 import { assertFrozenPytest, frozenCaseForProfile } from "./swe-frozen-catalog.ts";
 import { readSwePytestPolicy } from "./swe-test-feedback.ts";
 import { NEXT_EVALUATION_PROFILE } from "./evaluation-telemetry.ts";
-import { resolveSweProfile, SWE_FLASH_OFF_PYTEST_SINGLE_PROFILE, type SWE_TASK_LIMITS } from "./swe-profile.ts";
+import {
+	resolveSweProfile,
+	SWE_FLASH_OFF_PYTEST_SINGLE_PROFILE,
+	SWE_TASK_CONFIGURATION,
+	SWE_TASK_PROFILE,
+	type SWE_TASK_LIMITS,
+	verifiedProfileName,
+	verifiedSuite,
+} from "./swe-profile.ts";
 import {
 	claimTaskPairAuthorization,
 	loadTaskPairAuthorization,
@@ -44,7 +52,29 @@ const execute = process.argv.includes("--execute");
 const batchId = argument("--batch-id");
 const stub = argument("--local-stub-url");
 const offlinePolicyPath = argument("--offline-denial-policy");
-const comparisonProfile = argument("--comparison-profile");
+const sweId = argument("--swebench-id");
+const modeOverride = argument("--task-mode");
+let comparisonProfile = argument("--comparison-profile");
+if (process.argv.includes("--verified-suite")) {
+	for (const flag of ["--swebench-id", "--task-mode", "--comparison-profile"]) {
+		const value = argument(flag);
+		if (process.argv.filter((item) => item === flag).length > 1 ||
+			(process.argv.includes(flag) && (!value || value.startsWith("--"))))
+			throw new Error("SWE_VERIFIED_ARGUMENT_INVALID");
+	}
+	if (process.argv.length === 3) {
+		console.log(JSON.stringify({ status: "not_run", ...verifiedSuite }, null, 2));
+		process.exit(0);
+	}
+	if (comparisonProfile) {
+		if (modeOverride || !resolveSweProfile(comparisonProfile)) throw new Error("SWE_VERIFIED_ARGUMENT_INVALID");
+	} else {
+		if (!sweId) throw new Error("SWE_VERIFIED_INSTANCE_REQUIRED");
+		// Preserve the original single-Astropy package invocation.
+		comparisonProfile = sweId === SWE_TASK_CONFIGURATION.instanceId && !modeOverride
+			? SWE_TASK_PROFILE : verifiedProfileName(sweId, modeOverride ?? "v2");
+	}
+}
 const taskPair = comparisonProfile === TASK_PAIR_PROFILE;
 const swe = resolveSweProfile(comparisonProfile);
 const frozenCase = frozenCaseForProfile(comparisonProfile);
@@ -52,9 +82,10 @@ const frozenAuthorization = argument("--swe-frozen-authorization");
 if (process.argv.includes("--swe-frozen-authorization") && (!frozenCase || stub || !execute || !frozenAuthorization))
 	throw new Error("SWE_FROZEN_BATCH_UNAUTHORIZED");
 const hostGrantProfile = taskPair || Boolean(swe);
-const sweId = argument("--swebench-id");
 const sweMirror = argument("--swebench-mirror");
 const swePytestPath = argument("--swe-pytest-policy");
+if (swe && "taskMode" in swe.configuration && process.argv.includes("--swe-pytest-policy"))
+	throw new Error("SWE_VERIFIED_SOURCE_ONLY");
 if (execute && comparisonProfile === SWE_FLASH_OFF_PYTEST_SINGLE_PROFILE && !swePytestPath)
 	throw new Error("SWE_PYTEST_POLICY_REQUIRED");
 if (process.argv.includes("--swe-pytest-policy") && (!swePytestPath || swe?.admission !== "instances" || swe.cells.length !== 1 || !execute))
@@ -256,7 +287,7 @@ for (let index = 0; index < specs.length; index++) {
 	const spec = specs[index]!;
 	const state = cells[index]!;
 	const instance = flash?.configuration.instances[index];
-	const mode = instance ? "off" : spec.id;
+	const mode = flash ? ("taskMode" in flash.configuration ? flash.configuration.taskMode : "off") : spec.id;
 	if (reservedMaximumUsd + CONTROLLED_LIMITS.maxCostUsd > CONTROLLED_LIMITS.maxBatchCostUsd + Number.EPSILON) {
 		stoppedReason = "batch_budget_reservation";
 		save();

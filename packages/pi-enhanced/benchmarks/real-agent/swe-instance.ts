@@ -29,6 +29,9 @@ interface Selection extends Identity {
 
 export function readSweManifest() {
 	return JSON.parse(readFileSync(manifestPath, "utf8")) as {
+		dataset: string;
+		split: string;
+		revision: string;
 		parquetSha256: string;
 		instances: Array<Selection & { problem_statement?: string }>;
 	};

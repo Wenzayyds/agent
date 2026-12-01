@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { afterAll, expect, it } from "vitest";
 import { CONTROLLED_IMAGE } from "../../benchmarks/real-agent/controlled-cases.ts";
 import { digest } from "../../benchmarks/real-agent/evaluation-identity.ts";
-import { SWE_FLASH_OFF_CONFIGURATION, SWE_FLASH_OFF_PROFILE, SWE_FLASH_OFF_SINGLE_PROFILE } from "../../benchmarks/real-agent/swe-profile.ts";
+import { SWE_FLASH_OFF_CONFIGURATION, SWE_FLASH_OFF_PROFILE, SWE_FLASH_OFF_SINGLE_PROFILE, verifiedSuite } from "../../benchmarks/real-agent/swe-profile.ts";
 import { loadSweTask, swePrompt } from "../../benchmarks/real-agent/swebench.ts";
 import { readSweFlashOffInputs } from "../../benchmarks/real-agent/task-pair-authorization.ts";
 import { close, dockerImageAvailable, startStubProvider, textSse, toolCallSse, toolCallsSse } from "../fixtures/runner-support.ts";
@@ -21,6 +21,57 @@ const cases = [
 ] as const;
 const available = Boolean(mirror) && dockerImageAvailable();
 const pairedInputs: Array<Record<string, unknown>> = [];
+
+const verifiedMirrors = process.env.PI_ENHANCED_SWE_VERIFIED_MIRRORS;
+it.skipIf(!verifiedMirrors || !dockerImageAvailable()).each(verifiedSuite.instances)(
+	"exports independent OFF and V2 predictions for $instanceId through the Verified CLI",
+	async ({ instanceId, baseCommit }) => {
+		const repo = instanceId.split("__")[1]!.split("-")[0]!;
+		const task = loadSweTask(instanceId, join(verifiedMirrors!, repo + ".git"));
+		const path = repo === "pytest" ? "src/_pytest/__init__.py" : repo + "/__init__.py";
+		const source = execFileSync("git", ["-C", task.mirror, "show", baseCommit + ":" + path], { encoding: "utf8" });
+		const line = source.split(/\r?\n/u).find((text) => text.length > 12 && source.split(text).length === 2)!;
+		const dir = mkdtempSync(join(tmpdir(), "pi-verified-"));
+		try {
+			for (const mode of verifiedSuite.modes) {
+				const provider = await startStubProvider((body, response) => {
+					const messages = body.messages as Array<{ role: string; content: unknown }>;
+					const user = messages.find((message) => message.role === "user")?.content;
+					expect(Array.isArray(user) ? user.map((part) => part.text).join("") : user).toBe(swePrompt(task.issue.problem_statement));
+					const tools = (body.tools as Array<{ function: { name: string } }>).map((tool) => tool.function.name);
+					expect(tools.includes("enhanced_task_plan_update")).toBe(mode === "v2");
+					response.writeHead(200, { "Content-Type": "text/event-stream" });
+					response.end(messages.some((message) => message.role === "tool") ? textSse("Done.", 100, 10) :
+						toolCallSse("edit", { path, edits: [{ oldText: line, newText: line + "\n# Verified transport test." }] }, 100, 10));
+				});
+				try {
+					const batch = "swe_verified_stub_" + mode;
+					const child = spawn(process.execPath, [join(root, "packages/pi-enhanced/benchmarks/real-agent/run-controlled.ts"),
+						"--verified-suite", "--swebench-id", instanceId, "--swebench-mirror", task.mirror, "--task-mode", mode,
+						"--execute", "--batch-id", batch, "--output-dir", dir, "--local-stub-url", provider.url], {
+						cwd: root, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+						env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP,
+							HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, MOCK_PROVIDER_KEY: "mock-upstream-key",
+							PI_ENHANCED_REAL_MODEL_EVAL: "1", PI_ENHANCED_LOCAL_STUB_EVAL: "1" },
+					});
+					let stderr = "";
+					child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+					const code = await new Promise((done, reject) => { child.once("error", reject); child.once("close", done); });
+					expect(code, stderr).toBe(0);
+					const report = JSON.parse(readFileSync(join(dir, batch, "batch.json"), "utf8"));
+					expect(report).toMatchObject({ stoppedReason: null, cells: [{ continuationReady: true,
+						result: { instanceId, taskMode: mode, repositoryCommit: baseCommit, patchExportStatus: "exported", resolved: null } }] });
+					const prediction = JSON.parse(readFileSync(join(dir, batch, batch + "_" + mode, "swebench", "predictions.jsonl"), "utf8"));
+					expect(prediction).toMatchObject({ instance_id: instanceId, model_patch: expect.stringContaining("Verified transport test.") });
+				} finally {
+					await close(provider.server);
+				}
+			}
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 180_000,
+);
 
 it.skipIf(!available)("runs all five Flash OFF instances with distinct admission, fixed budgets and clean shutdown", async () => {
 	const evidence = process.env.PI_ENHANCED_SWE_FLASH_OFF_EVIDENCE;

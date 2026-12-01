@@ -66,6 +66,8 @@ export async function main(): Promise<void> {
 		throw new Error("SWE_PYTEST_SCOPE_INVALID");
 	const comparisonProfile = argument("--comparison-profile");
 	const swe = resolveSweProfile(comparisonProfile);
+	if (swe && "taskMode" in swe.configuration && process.argv.includes("--swe-pytest-policy"))
+		throw new Error("SWE_VERIFIED_SOURCE_ONLY");
 	if (execute && comparisonProfile === SWE_FLASH_OFF_PYTEST_SINGLE_PROFILE && !swePytestPath)
 		throw new Error("SWE_PYTEST_POLICY_REQUIRED");
 	if (swePytestPath && ((!localStubUrl || swe) && (swe?.admission !== "instances" || swe.cells.length !== 1)))
@@ -78,7 +80,7 @@ export async function main(): Promise<void> {
 		(!sweMirror ||
 			!taskMode ||
 			(swe.admission === "instances"
-				? !flashInstance || taskMode !== "off"
+				? !flashInstance || taskMode !== ("taskMode" in swe.configuration ? swe.configuration.taskMode : "off")
 				: sweId !== swe.configuration.instanceId ||
 					(swe.admission !== "all" && !swe.cells.some((cell) => cell.id === taskMode))))
 	)

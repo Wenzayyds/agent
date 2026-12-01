@@ -14,6 +14,8 @@ import { installSessionBudget } from "../../src/context/session-budget.ts";
 import { createProjectScope } from "../../src/memory/project-scope.ts";
 import { TaskProvider, createTaskStorageScope } from "../../src/task-manager/provider.ts";
 import { TaskService } from "../../src/task-manager/service.ts";
+import { registerScopedTaskReaderBroker } from "../../src/task-manager/reader.ts";
+import type { ScopedTaskSummary } from "../../src/task-manager/contracts.ts";
 import { createCheckpoint } from "../../src/task-manager/recovery.ts";
 import { close, startStubProvider, textSse } from "../fixtures/runner-support.ts";
 
@@ -67,6 +69,93 @@ function request(url: string) {
 afterEach(async () => {
 	await Promise.all([...children].map(terminate));
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
+it("charges planning, bound execution and unbound reflection to one session ledger", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-budget-model-plan-"));
+	dirs.push(root);
+	writeFileSync(join(root, "pi-enhanced.json"), JSON.stringify({ budget: { maxRequests: 2 } }));
+	let forwarded = 0;
+	const stub = await startStubProvider((_body, res) => {
+		forwarded++;
+		res.writeHead(200, { "Content-Type": "text/event-stream" }).end(textSse("ok", 100, 20));
+	});
+	const scope = createProjectScope({ cwd: root, agentDir: root });
+	const events = createEventBus();
+	const sessionId = "plan-session";
+	let task: ScopedTaskSummary | null = null;
+	registerScopedTaskReaderBroker(events, {
+		scope,
+		sessionId,
+		reader: {
+			get: async () => task,
+			getActive: async () => task,
+			getActiveNow: () => task,
+		},
+	});
+	const entries: unknown[] = [];
+	const model = { provider: "fixture", id: "deepseek-flash", api: "openai-completions", baseUrl: stub.url };
+	const ctx = {
+		cwd: root,
+		isProjectTrusted: () => true,
+		model,
+		modelRegistry: { getApiKeyForProvider: () => "mock-upstream-key" },
+		sessionManager: { getEntries: () => entries, getSessionId: () => sessionId },
+	};
+	let transport: (event: { model: typeof model }, context: typeof ctx) => Promise<typeof fetch>;
+	let closeBudget: (() => Promise<void>) | undefined;
+	try {
+		installSessionBudget(
+			{
+				events,
+				on: (name: string, handler: never) => {
+					if (name === "model_request_fetch") transport = handler;
+					if (name === "session_shutdown") closeBudget = handler;
+				},
+				registerCommand() {},
+				appendEntry(customType: string, data: unknown) {
+					entries.push({ type: "custom", customType, data });
+				},
+			} as never,
+			root,
+			{
+				provider: model.provider,
+				model: model.id,
+				baseUrl: model.baseUrl,
+				pricing: { inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 },
+			},
+		);
+		const send = async () => {
+			const request = await transport({ model }, ctx);
+			return request(stub.url + "/chat/completions", {
+				method: "POST",
+				body: JSON.stringify({ model: model.id, stream: true, messages: [{ role: "user", content: "report" }] }),
+			});
+		};
+		expect(await (await send()).text()).toContain("[DONE]");
+		task = {
+			taskId: "model-plan",
+			modelPlanSession: sessionId,
+			sessionId,
+			projectId: scope.projectId,
+			branchLeafId: null,
+			goal: "Fix",
+			status: "running",
+			revision: 1,
+			planRevision: 1,
+			reconciliationCount: 0,
+			observedAt: 1,
+			steps: [],
+		};
+		expect(await (await send()).text()).toContain("[DONE]");
+		task = null;
+		expect(await (await send()).json()).toEqual({ error: "GATEWAY_REQUEST_LIMIT" });
+		expect(forwarded).toBe(2);
+		expect(entries).toHaveLength(1);
+	} finally {
+		await closeBudget?.();
+		await close(stub.server);
+	}
 });
 
 it("carries settled requests, tokens, cost and the original deadline into a distinct process", async () => {

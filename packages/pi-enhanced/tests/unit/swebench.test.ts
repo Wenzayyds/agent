@@ -21,6 +21,44 @@ import {
 import { compactSweGrep, compactSweRead } from "../../src/sandbox/tools.ts";
 
 describe("SWE-bench Verified adapter", () => {
+	const controller = resolve(import.meta.dirname, "../../benchmarks/real-agent/run-controlled.ts");
+	const verified = (...args: string[]) => JSON.parse(execFileSync(process.execPath,
+		["--experimental-strip-types", controller, "--verified-suite", ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
+
+	it("previews six pinned Verified test cases and admits each in OFF and V2", () => {
+		const preview = verified();
+		expect(preview).toMatchObject({ status: "not_run", dataset: "princeton-nlp/SWE-bench_Verified", split: "test",
+			revision: "c104f840cc67f8b6eec6f759ebc8b2693d585d4a", modes: ["off", "v2"] });
+		const ids = ["astropy__astropy-14182", "astropy__astropy-14309", "psf__requests-1921",
+			"psf__requests-5414", "pytest-dev__pytest-10051", "pytest-dev__pytest-10356"];
+		expect(preview.instances.map((row: { instanceId: string }) => row.instanceId)).toEqual(ids);
+		for (const row of preview.instances) {
+			for (const mode of ["off", "v2"]) {
+				const plan = verified("--swebench-id", row.instanceId, "--swebench-mirror", ".", "--task-mode", mode);
+				expect(plan.cells).toMatchObject([{ id: mode, instanceId: row.instanceId, treatment: mode === "v2" }]);
+				expect(plan.configuration.instances).toMatchObject([{ baseCommit: row.baseCommit, instanceId: row.instanceId }]);
+				expect(plan.configuration.moduleTools[mode]).toEqual(mode === "off" ? [] : ["enhanced_task_get", "enhanced_task_plan_update"]);
+			}
+		}
+	}, 30_000);
+
+	it("rejects unselected cases, ambiguous modes and execution without a fresh grant", () => {
+		const selected = ["--swebench-id", "psf__requests-1921", "--swebench-mirror", "."];
+		expect(() => verified("--execute")).toThrow(/SWE_VERIFIED_INSTANCE_REQUIRED/u);
+		expect(() => verified("--swebench-id", "psf__requests-1724", "--swebench-mirror", ".")).toThrow(/SWE_VERIFIED_INSTANCE_UNKNOWN/u);
+		expect(() => verified(...selected, "--task-mode", "v1")).toThrow(/SWE_VERIFIED_MODE_INVALID/u);
+		expect(() => verified(...selected, "--task-mode", "off", "--task-mode", "v2")).toThrow(/SWE_VERIFIED_ARGUMENT_INVALID/u);
+		expect(() => verified(...selected, "--swe-pytest-policy", "other.json")).toThrow(/SWE_VERIFIED_SOURCE_ONLY/u);
+		expect(() => verified(...selected, "--execute")).toThrow(/TASK_PAIR_REAL_AUTHORIZATION_REQUIRED/u);
+	});
+
+	it("keeps the original Astropy CLI and explicit historical profiles available", () => {
+		const old = verified("--swebench-id", "astropy__astropy-13033", "--swebench-mirror", ".");
+		expect(old.configuration.profile).toBe("swe-task-v1");
+		expect(old.cells.map((cell: { id: string }) => cell.id)).toEqual(["off", "v1", "v2"]);
+		const frozen = verified("--comparison-profile", "swe-flash-frozen-2", "--swebench-mirror", ".", "--swebench-id", "pytest-dev__pytest-7521");
+		expect(frozen.cells).toMatchObject([{ id: "off_2", instanceId: "pytest-dev__pytest-7521" }]);
+	});
 	it("caps a SWE read page after JSON escaping and resumes at the next complete line", () => {
 		const path = "astropy/units/format/cds.py";
 		const lines = Array.from({ length: 5 }, (_, index) => index + " han 汉字\\\"".repeat(90));

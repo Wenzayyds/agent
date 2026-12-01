@@ -217,8 +217,13 @@ export class TaskRuntime {
 		if (!binding || binding.taskId !== taskId) return null;
 		const value = this.service.get(taskId);
 		if (!value) return null;
+		const modelPlanSession =
+			this.config.mode === "v2"
+				? this.service.provider.modelPlanEvents(taskId).find((e) => e.type === "v2_create")?.data.session
+				: undefined;
 		return {
 			taskId,
+			...(typeof modelPlanSession === "string" ? { modelPlanSession } : {}),
 			projectId: value.task.projectId,
 			sessionId: binding.sessionId,
 			branchLeafId: binding.branchLeafId,

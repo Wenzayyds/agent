@@ -120,18 +120,16 @@ export function installSessionBudget(
 			.getEntries()
 			.findLast((entry) => entry.type === "custom" && entry.customType === gatewayAnchor);
 		const persisted =
-			anchor?.type === "custom" ? (anchor.data as { projectId?: string; taskId?: string }) : undefined;
-		const taskId = task?.taskId ?? (persisted?.projectId === project.projectId ? persisted.taskId : undefined);
+			anchor?.type === "custom"
+				? (anchor.data as { projectId?: string; taskId?: string; sessionId?: string })
+				: undefined;
+		const parent = persisted?.projectId === project.projectId ? persisted : undefined;
+		const taskId = (task?.modelPlanSession ? undefined : task?.taskId) ?? parent?.taskId;
+		const sessionId = task?.modelPlanSession ?? parent?.sessionId ?? ctx.sessionManager.getSessionId();
 		const id = createHash("sha256")
-			.update(
-				JSON.stringify([
-					project.projectId,
-					taskId ? "task" : "session",
-					taskId ?? ctx.sessionManager.getSessionId(),
-				]),
-			)
+			.update(JSON.stringify([project.projectId, taskId ? "task" : "session", taskId ?? sessionId]))
 			.digest("hex");
-		return { id, projectId: project.projectId, taskId };
+		return { id, projectId: project.projectId, taskId, sessionId };
 	};
 	const settings = (ctx: ExtensionContext) =>
 		loadTaskBudget({ agentDir, cwd: ctx.cwd, projectTrusted: !ccr && ctx.isProjectTrusted() });
@@ -219,7 +217,13 @@ export function installSessionBudget(
 				},
 				Math.max(0, gateway.deadlineAt! - Date.now()),
 			).unref();
-			pi.appendEntry(gatewayAnchor, { projectId: destination.projectId, taskId: destination.taskId });
+			pi.appendEntry(gatewayAnchor, {
+				projectId: destination.projectId,
+				taskId: destination.taskId,
+				...(destination.sessionId !== ctx.sessionManager.getSessionId()
+					? { sessionId: destination.sessionId }
+					: {}),
+			});
 			return gateway;
 		})();
 		try {

@@ -6,7 +6,33 @@
 - `run-real-agent.ts`：单组入口，负责参数、授权、准备、执行、收集及最终清理。
 - `swebench.ts`：独立官方 Harness 的命令行入口，并保留已有评测接口的导出。
 
-三个入口保持原路径，沿用现有命令行参数和结果字段。`npm run evaluate:swe --workspace=@wz-agent/pi-enhanced -- ...` 选择 SWE profile；仍须提供原实例、镜像、批次和输出参数。真实执行还须有当前 Commit 的 CI 证据和新的一次性宿主授权。
+## SWE-bench Verified 六题样本
+
+在仓库根目录运行以下命令可查看题号、基线提交、题面哈希和数据版本。样本取自官方 `test` 的 500 道题，每个仓库各两道。之前演示过的 Requests-1724 和 pytest-10081 均未选入。六题的结果应单独报告。
+
+```bash
+npm run --silent evaluate:swe --workspace=@wz-agent/pi-enhanced
+```
+
+以 Requests-1921 为例，`MIRROR` 指向含该基线提交的本地 Git 镜像，origin 须对应公开上游仓库。以下命令预览一次 V2 运行。将 `v2` 换为 `off` 可预览相同题目、模型、预算和基础工具权限下的 Pi 对照组。
+
+```bash
+npm run --silent evaluate:swe --workspace=@wz-agent/pi-enhanced -- \
+  --swebench-id psf__requests-1921 --swebench-mirror "$MIRROR" --task-mode v2
+```
+
+实际运行按题目和模式分别使用新的批次 ID（如 `swe_verified_req1921_v2`）和一次性授权。在上述命令后追加 `--execute --batch-id "$BATCH" --task-pair-authorization "$GRANT" --ci-evidence "$CI" --output-dir "$OUT"`，并按原执行器约定设置 `PI_ENHANCED_REAL_MODEL_EVAL=1`。预览输出的配置哈希和该题的首请求校准输入用于绑定授权。每次上限为 20 个请求、200,000 Token、0.08 美元。原有实验仍可显式传 `--comparison-profile` 运行。
+
+这个样本采用已有的受限源码协议。Agent 可读公开测试、修改已跟踪的源码，最终补丁由独立的官方 Docker Harness 运行测试。这个配置测的是仓库级补丁修复能力，Agent 执行期间没有 pytest 反馈。以 V2 为例，以下命令从该次结果目录读取预测和对应的执行证据。`HARNESS`、`PARQUET` 和新的独立输出目录 `GRADE` 均使用绝对路径。
+
+```bash
+CELL="$OUT/$BATCH/${BATCH}_v2/swebench"
+node packages/pi-enhanced/benchmarks/real-agent/swebench.ts --execute \
+  --instance psf__requests-1921 --prediction "$CELL/predictions.jsonl" --agent-result "$CELL/result.json" \
+  --harness-checkout "$HARNESS" --parquet "$PARQUET" --output-dir "$GRADE"
+```
+
+评分器校验 Harness 提交 `726c5461e2ef52d83cf1ea2107870a8bb3328d57`、官方 Parquet 哈希和补丁来源。只有实际判分返回 `resolved` 才计为解题成功。复现离线对接测试时，设置 `PI_ENHANCED_SWE_VERIFIED_MIRRORS` 指向包含 `astropy.git`、`requests.git` 和 `pytest.git` 的目录，再运行 `tests/e2e/swebench-stub.test.ts`。回环 Stub 用于验证两种模式的工具权限和补丁传递。
 
 ## Requests-1142 的行为验证
 

@@ -85,8 +85,9 @@ export const SWE_PRO_TASK_CONFIGURATION = Object.freeze({
 });
 
 export const SWE_FLASH_OFF_PROFILE = "swe-flash-off-v1";
-const verifiedSelection = readSweManifest().instances;
-function flashOffInstance(instanceId: string, issue: number) {
+const verifiedManifest = readSweManifest();
+const verifiedSelection = verifiedManifest.instances;
+function sweInstance(instanceId: string, cellId: string) {
 	const row = verifiedSelection.find((item) => item.instance_id === instanceId && item.role === "candidate");
 	if (!row?.problem_statement || digest(row.problem_statement) !== row.problem_sha256)
 		throw new Error("SWE_FLASH_OFF_INSTANCE_INVALID");
@@ -95,10 +96,10 @@ function flashOffInstance(instanceId: string, issue: number) {
 		baseCommit: row.base_commit,
 		problemSha256: row.problem_sha256,
 		userPromptSha256: digest(swePrompt(row.problem_statement)),
-		cellId: `off_${issue}`,
+		cellId,
 	};
 }
-const flashOffInstances = [13033, 13453, 14365, 14369, 14508].map((issue) => flashOffInstance("astropy__astropy-" + issue, issue));
+const flashOffInstances = [13033, 13453, 14365, 14369, 14508].map((issue) => sweInstance("astropy__astropy-" + issue, `off_${issue}`));
 const flashOffCells = flashOffInstances.map(({ cellId }) => ({ ...SWE_TASK_CELLS[0]!, id: cellId }));
 export const SWE_FLASH_OFF_CONFIGURATION = Object.freeze({
 	profile: SWE_FLASH_OFF_PROFILE,
@@ -123,7 +124,7 @@ export const SWE_FLASH_OFF_SINGLE_CONFIGURATION = Object.freeze({
 });
 
 export const SWE_FLASH_OFF_PYTEST_SINGLE_PROFILE = "swe-flash-off-pytest-single-v1";
-const pytestSingleInstance = flashOffInstance("astropy__astropy-7671", 7671);
+const pytestSingleInstance = sweInstance("astropy__astropy-7671", "off_7671");
 const pytestSingleCells = [{ ...SWE_TASK_CELLS[0]!, id: pytestSingleInstance.cellId }];
 export const SWE_FLASH_OFF_PYTEST_SINGLE_CONFIGURATION = Object.freeze({
 	...SWE_FLASH_OFF_SINGLE_CONFIGURATION,
@@ -148,7 +149,7 @@ export const SWE_FLASH_OFF_FOUR_CONFIGURATION = Object.freeze({
 });
 
 const frozenProfiles = frozenCases.map((row) => {
-	const instance = flashOffInstance(row.instanceId, row.order);
+	const instance = sweInstance(row.instanceId, `off_${row.order}`);
 	if (instance.baseCommit !== row.baseCommit || instance.problemSha256 !== row.publicIssueSha256)
 		throw new Error("SWE_FROZEN_CATALOG_MISMATCH");
 	const cells = [{ ...SWE_TASK_CELLS[0]!, id: instance.cellId }];
@@ -166,6 +167,48 @@ const frozenProfiles = frozenCases.map((row) => {
 		admission: "instances" as const,
 	};
 });
+
+const verifiedModes = ["off", "v2"] as const;
+const verifiedIds = [
+	"astropy__astropy-14182", "astropy__astropy-14309",
+	"psf__requests-1921", "psf__requests-5414",
+	"pytest-dev__pytest-10051", "pytest-dev__pytest-10356",
+];
+export const verifiedSuite = {
+	dataset: verifiedManifest.dataset,
+	split: verifiedManifest.split,
+	revision: verifiedManifest.revision,
+	parquetSha256: verifiedManifest.parquetSha256,
+	modes: verifiedModes,
+	instances: verifiedIds.map((id) => {
+		const { instanceId, baseCommit, problemSha256 } = sweInstance(id, "off");
+		return { instanceId, baseCommit, problemSha256 };
+	}),
+};
+
+export function verifiedProfileName(id: string, mode: string) {
+	if (!verifiedIds.includes(id)) throw new Error("SWE_VERIFIED_INSTANCE_UNKNOWN");
+	if (mode !== "off" && mode !== "v2") throw new Error("SWE_VERIFIED_MODE_INVALID");
+	return `swe-verified-${id}-${mode}` as const;
+}
+
+const verifiedProfiles = verifiedIds.flatMap((id) => verifiedModes.map((mode) => {
+	const cell = SWE_TASK_CELLS.find((entry) => entry.id === mode)!;
+	return {
+		configuration: {
+			...SWE_FLASH_OFF_SINGLE_CONFIGURATION,
+			profile: verifiedProfileName(id, mode),
+			revision: verifiedSuite.revision,
+			taskMode: mode,
+			instances: [sweInstance(id, mode)],
+			cells: [{ id: cell.id, taskId: cell.taskId, variant: cell.variant }],
+			moduleTools: { [mode]: SWE_TASK_CONFIGURATION.moduleTools[mode] },
+		},
+		cells: [cell],
+		batchIdPattern: /^swe_verified_[a-z0-9_]{4,20}$/u,
+		admission: "instances" as const,
+	};
+}));
 
 // CLI and authorization share the same mode list, configuration and admission shape.
 const profiles = [
@@ -214,6 +257,7 @@ const profiles = [
 		compactGrep: SWE_FLASH_OFF_FOUR_CONFIGURATION.compactGrep,
 	},
 	...frozenProfiles,
+	...verifiedProfiles,
 ] as const;
 
 export type SweProfile = (typeof profiles)[number];

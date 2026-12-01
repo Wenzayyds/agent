@@ -208,6 +208,8 @@ export interface RecoveryPreflight {
 
 export interface ScopedTaskSummary {
 	taskId: string;
+	/** A plan proposed inside a running session shares its parent's budget. */
+	modelPlanSession?: string;
 	projectId: string;
 	sessionId: string;
 	branchLeafId: string | null;

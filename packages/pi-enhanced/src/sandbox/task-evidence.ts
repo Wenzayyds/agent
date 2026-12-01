@@ -23,6 +23,7 @@ export interface PytestReceipt extends PytestSnapshot {
 
 export interface TaskPytestSource {
 	workspace: string;
+	readonly targets?: readonly string[];
 	current(target: string): PytestSnapshot | undefined;
 }
 export type PytestAttempt = {
@@ -68,6 +69,7 @@ export function createTaskPytestEvidence(config: SandboxConfig, policy: PytestCo
 	};
 	const source: TaskPytestSource = {
 		workspace: config.workspace,
+		targets: [...policy.tests],
 		current(target) {
 			if (!active()) return undefined;
 			try {
@@ -79,7 +81,12 @@ export function createTaskPytestEvidence(config: SandboxConfig, policy: PytestCo
 	};
 	return {
 		source,
-		receipt(evidence: PytestEvidence, result: PytestResult, usedDefaultTargets = false, boundTarget?: string): PytestReceipt | undefined {
+		receipt(
+			evidence: PytestEvidence,
+			result: PytestResult,
+			usedDefaultTargets = false,
+			boundTarget?: string,
+		): PytestReceipt | undefined {
 			const target = evidence.targets.length === 1 ? evidence.targets[0] : boundTarget;
 			if (!active() || !target || !evidence.targets.includes(target)) return undefined;
 			const identity = snapshot(target, evidence.files);
