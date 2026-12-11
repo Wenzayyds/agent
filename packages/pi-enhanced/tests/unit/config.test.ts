@@ -27,7 +27,8 @@ afterEach(() => {
 });
 
 describe("P0 shared configuration regression", () => {
-	it("keeps untrusted defaults disabled and honours independent global switches", () => {
+	// Keep the version-freeze test identity. This case checks the fail-closed untrusted defaults.
+	it("keeps all four modules disabled by default and independently switchable", () => {
 		const loaders = {
 			"mcp-policy": loadMcpPolicyConfig,
 			memory: loadMemoryConfig,
