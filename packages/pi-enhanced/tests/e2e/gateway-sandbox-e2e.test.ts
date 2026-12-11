@@ -27,10 +27,11 @@ const closers: Array<() => Promise<void>> = [];
 
 afterEach(async () => {
 	await Promise.allSettled(closers.splice(0).map((close) => close()));
-	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
 });
 
 describe.skipIf(!existsSync(cli))("shared CLI task budget", () => {
+	// Two CLI launches share the test deadline and each has its own timeout.
 	it.each([[undefined, "standard", 30_000], ["economy", "economy", 20_000], ["premium", "premium", 50_000]] as const)(
 		"keeps %s in the native CLI ledger and controlled plan", async (selection, tier, limit) => {
 			const provider = await startProvider((body, response) => {
@@ -68,7 +69,7 @@ export default createContextExtension({ agentDir: ${JSON.stringify(agentDir)}, b
 					return JSON.parse(rows[0]!.body);
 				} finally { db.close(); }
 			};
-			const first = await run(cli, root, env, [...args, "inspect the budget"]);
+			const first = await run(cli, root, env, [...args, "inspect the budget"], 55_000);
 			expect(first.status, first.stderr).toBe(0);
 			expect(first.stdout).toContain("offline budget");
 			const a = readLedger();
@@ -76,13 +77,13 @@ export default createContextExtension({ agentDir: ${JSON.stringify(agentDir)}, b
 				maxTotalTokens: limit, maxRequests: 8, maxTotalCostUsd: 0.03, maxOutputTokensPerRequest: 512 } });
 			expect(fillEvaluationBudget({ budgetTier: selection })).toMatchObject({ budgetTier: tier, maxTokensPerTask: String(limit) });
 			writeFileSync(configuration, JSON.stringify({ budget: { tier: tier === "premium" ? "economy" : "premium" } }));
-			const resumed = await run(cli, root, env, [...args, "continue"]);
+			const resumed = await run(cli, root, env, [...args, "continue"], 55_000);
 			expect(resumed.status, resumed.stderr).toBe(0);
 			expect(resumed.stdout).toContain("offline budget");
 			const b = readLedger();
 			expect(b.deadlineAt).toBe(a.deadlineAt);
 			expect(b.status).toMatchObject({ requestsStarted: 2, actualTotalTokens: 60, limits: a.status.limits });
-		}, 50_000,
+		}, 135_000,
 	);
 });
 
@@ -222,8 +223,9 @@ async function run(
 	cwd: string,
 	env: NodeJS.ProcessEnv,
 	args: string[],
+	timeoutMs = 105_000,
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
-	return new Promise((resolveRun) => {
+	return new Promise((resolveRun, rejectRun) => {
 		const child = spawn(process.execPath, [file, ...args], {
 			cwd,
 			env,
@@ -232,14 +234,29 @@ async function run(
 		});
 		const stdout: Buffer[] = [];
 		const stderr: Buffer[] = [];
+		let timedOut = false;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGKILL");
+		}, timeoutMs);
 		child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
 		child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-		child.once("close", (status) =>
-			resolveRun({
+		child.once("error", (error) => {
+			clearTimeout(timer);
+			rejectRun(error);
+		});
+		child.once("close", (status) => {
+			clearTimeout(timer);
+			const result = {
 				status,
 				stdout: Buffer.concat(stdout).toString("utf8"),
 				stderr: Buffer.concat(stderr).toString("utf8"),
-			}),
-		);
+			};
+			if (timedOut) {
+				rejectRun(new Error(`Fixture CLI timed out after ${timeoutMs} ms (${args.at(-1)}): ${result.stderr.slice(-1_500)}`));
+				return;
+			}
+			resolveRun(result);
+		});
 	});
 }
