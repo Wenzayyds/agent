@@ -161,9 +161,9 @@ it("ranks authorized vector hits by similarity and configurable age before takin
 	const clock = vi.spyOn(Date, "now");
 	try {
 		clock.mockReturnValue(now - 90 * 86_400_000);
-		const older = await verify(store, { kind: "fact", content: "original release policy", source });
+		const older = await verify(store, { kind: "fact", type: "episodic", scope: {kind:"project"}, content: "original release policy", source });
 		clock.mockReturnValue(now);
-		const newer = await verify(store, { kind: "fact", content: "recent release policy", source }, "recent.txt");
+		const newer = await verify(store, { kind: "fact", type: "episodic", scope: {kind:"project"}, content: "recent release policy", source }, "recent.txt");
 		const search = index.search;
 		index.search = async (query) => (await search(query)).map((hit) => ({
 			...hit, score: hit.memoryId === older.id ? 0.9 : 0.6,
@@ -425,7 +425,8 @@ it("keeps working TTL and bindings exact, filters episode evidence and resolves 
 	const lookup = { text: "", preferenceKey: "view.detail" };
 	expect((await store.search(lookup)).map(({ id }) => id)).toEqual([last.id]);
 	await store.review(last.id, "mark_stale", last.revision, "user revoked");
-	expect((await store.search(lookup)).map(({ id }) => id)).toEqual([first.id]);
+	expect(await store.search(lookup)).toEqual([]);
+	expect(await store.getVisible(first.id)).toBeNull();
 	expect(await store.search({ text: "", preferenceKey: "view" })).toEqual([]);
 });
 
@@ -469,4 +470,75 @@ it("re-reads the authoritative revision before returning a peer Reader result", 
 		return {};
 	});
 	expect(await reader.search({ text: "late archive" })).toEqual([]);
+});
+
+it("refills lexical results past fifty withdrawn sources and ranks exact code paths first", async () => {
+	const store=await openStore();
+	const keep=await verify(store,{kind:"fact",content:"数据库迁移前备份 src/cache_v2.ts checkpoint",source},"keep.txt");
+	for(let i=0;i<51;i++) {
+		const file=i+".txt";
+		await verify(store,{kind:"fact",content:"checkpoint "+i,source},file);
+		writeFileSync(join(store.scope.rootPath,file),"withdrawn");
+	}
+	expect((await store.search({text:"checkpoint",limit:1,order:"recent"})).map(row=>row.id)).toEqual([keep.id]);
+	await verify(store,{kind:"fact",content:"数据库迁移 src/cache-v2.ts",source},"similar.txt");
+	expect((await store.search({text:"src/cache_v2.ts",limit:1}))[0]?.id).toBe(keep.id);
+	expect((await store.search({text:"数据库 迁移"})).map(row=>row.id)).toContain(keep.id);
+	expect((await store.search({text:"迁移 备份"})).map(row=>row.id)).toEqual([keep.id]);
+	for (const [i, name] of ["C++", "C#", "C"].entries())
+		await verify(store, {kind:"fact", content:"Use "+name+" toolchain", source}, "tool"+i+".txt");
+	for (const name of ["C++", "C#"])
+		expect((await store.search({text:name})).map(row=>row.content)).toEqual(["Use "+name+" toolchain"]);
+});
+
+it("preserves the current confirmed preference until the scheduled switch, including on reopen",async()=>{
+	const store=await openStore();
+	const ctx={hasUI:true,sessionManager:{getSessionId:()=>"session"},ui:{confirm:async()=>true}} as unknown as ExtensionCommandContext;
+	const now=Date.now();
+	const clock=vi.spyOn(Date,"now").mockReturnValue(now);
+	const create=async(value:string,validFrom?:number,validUntil?:number)=>{
+		const row=await store.saveCandidate({kind:"decision",type:"preference",content:"Use "+value, data:{value},source,metadata:{subjectKey:"language",validFrom,validUntil}});
+		return store.confirmByUser(row.id,row.revision,ctx);
+	};
+	try {
+		const old=await create("Go");
+		const originalEnd = now + 3 * 86_400_000;
+		const current=await create("Python", undefined, originalEnd);
+		writeFileSync(join(store.scope.rootPath,"old.txt"),old.content);
+		await expect(store.verifyFileFact(old.id,{relativePath:"old.txt",exactExcerpt:old.content},(await store.get(old.id))!.revision)).rejects.toThrow("user-confirmed");
+		await expect(store.updateContent(current.id,"Use Go",current.revision)).rejects.toThrow("requires a value");
+		const future=await create("Rust",now+86_400_000);
+		await store.archive(future.id, future.revision);
+		expect((await store.get(current.id))?.validUntil).toBe(originalEnd);
+		const peer=await openMemoryService(store.scope);stores.push(peer);
+		clock.mockReturnValue(now+86_400_000);
+		expect((await peer.search({text:"language"})).map(row=>row.data?.value)).toEqual(["Python"]);
+		const next = await create("Kotlin", now+2*86_400_000);
+		expect(await peer.getVisible(next.id)).toBeNull();
+		expect((await peer.search({text:"language"})).map(row=>row.data?.value)).toEqual(["Python"]);
+		expect(await peer.getVisible(future.id)).toBeNull();
+		clock.mockReturnValue(now+2*86_400_000);
+		expect(await peer.getVisible(current.id)).toBeNull();
+		expect((await peer.search({text:"language"})).map(row=>row.data?.value)).toEqual(["Kotlin"]);
+	} finally {clock.mockRestore();}
+});
+
+it("returns the current vector revision once when an older revision leads the preceding page", async () => {
+	const store = await openStore();
+	const record = await verify(store, { kind: "decision", content: "Release approval policy", source });
+	const index = fakeIndex();
+	const sync = new MemoryVectorSync(store, index, embedding);
+	try {
+		await sync.flush();
+		const point = [...index.points.values()][0];
+		const current = { ...point, score: 0.8 };
+		const stale = { ...current, revision: current.revision - 1 };
+		const hits = [stale, ...Array.from({length: 35}, (_, i) => ({...current, memoryId: String(i)})), current, current];
+		index.search = async ({ offset = 0, limit }) => hits.slice(offset, offset + limit);
+		const results = await sync.search({ text: "approval" }, ["semantic"], 30,
+			async hit => hit.memoryId === record.id && hit.revision === record.revision);
+		expect(results.map(hit => [hit.memoryId, hit.revision])).toEqual([[record.id, record.revision]]);
+	} finally {
+		await sync.close();
+	}
 });

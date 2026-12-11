@@ -298,6 +298,19 @@ export class DocumentStore {
 		return row && hydrate(row);
 	}
 
+	overviewChunks(documentId: string, corpusId: string) {
+		const scope = { audience: "agent" as const, documentId, corpusId };
+		const ids = this.db
+			.prepare(`SELECT c.id FROM ${FROM_CHUNKS} WHERE ${VISIBILITY} ORDER BY c.ordinal`)
+			.all(...scopeParams(scope)) as { id: string }[];
+		const positions = [...new Set([0, Math.floor(ids.length / 2), ids.length - 1])];
+		return positions.flatMap((i) => {
+			const id = ids[i]?.id;
+			const row = id && this.chunk(id, scope);
+			return row ? [row] : [];
+		});
+	}
+
 	activeVersions(scope: SearchScope, model: string, collection: string): { id: string; version: number }[] {
 		return this.db
 			.prepare(`

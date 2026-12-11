@@ -1,0 +1,34 @@
+{
+  "corpus": [
+    ["rotation","The gateway rotates its session signing key every nine days."],
+    ["shards","导入任务把记录按客户编号分到八个分区。"],
+    ["overflow","When the event queue fills up, the producer writes new events to the local spool."],
+    ["limit","一次批量导出最多可以包含二百张图片。"],
+    ["codec","The activity report is saved in UTF-16LE."],
+    ["owner","Nightly reconciliation failures are assigned to the payments team."]
+  ],
+  "positive": [
+    ["h01","网关用来签会话的密钥多久换一次？","rotation"],
+    ["h02","What field determines the partition for an imported row?","shards"],
+    ["h03","事件队列满了以后，新来的事件先存在哪里？","overflow"],
+    ["h04","How many pictures can I export in a single batch?","limit"],
+    ["h05","活动报表使用哪种字符编码？","codec"],
+    ["h06","Who takes ownership if overnight reconciliation fails?","owner"]
+  ],
+  "near": [
+    ["hn01","Which algorithm generates the gateway session key?"],
+    ["hn02","导入分区里的记录保存多少天？"],
+    ["hn03","What is the maximum event queue capacity?"],
+    ["hn04","导出图片用的是哪种压缩算法？"],
+    ["hn05","How often is the activity report generated?"],
+    ["hn06","对账告警通过哪个渠道发送？"]
+  ],
+  "far": [
+    ["hf01","Why do some leaves turn red in autumn?"],
+    ["hf02","琵琶有几根弦？"],
+    ["hf03","What is the orbital period of Saturn?"],
+    ["hf04","古希腊人用什么材料制陶？"],
+    ["hf05","How does a bee communicate the direction of flowers?"],
+    ["hf06","长距离游泳时怎么换气？"]
+  ]
+}

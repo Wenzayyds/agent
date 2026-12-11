@@ -1,12 +1,38 @@
-import { preserveMemoryToolView } from "../memory/disclosure.ts";
+import { knowledgePageHintText } from "../knowledge/request-policy.ts";
+import { isKnowledgeTool, knowledgeResultReferences } from "../knowledge/tools.ts";
+import { MEMORY_SEARCH_TOOL, object, preserveMemoryToolView, resultText, sourceDigest } from "../memory/disclosure.ts";
 import { redactMemoryOutput } from "../memory/output-safety.ts";
-import type { ContextMessage } from "./contracts.ts";
+import type { ContextMessage, ContextToolOutputConfig, ToolOutputProtection, ToolOutputState } from "./contracts.ts";
+import type { StoredToolResult } from "./offload.ts";
+import { CONTEXT_RESTORE } from "./source-history.ts";
+import { withKnowledgeHint } from "./source-registry.ts";
 
 const TRUNCATION_MARKER = "[pi-enhanced context view: tool output truncated";
 
 export interface ToolOutputResult {
 	messages: ContextMessage[];
 	truncated: number;
+}
+
+type ResultMessage = Extract<ContextMessage, { role: "toolResult" }>;
+
+/** Render one already paired, text-only result. An absent limit requests redaction only. */
+function ordinaryToolView(message: ResultMessage, original: string, text: string, limit?: number) {
+	if (limit === undefined || text.length <= limit) {
+		return {
+			message:
+				text === original
+					? message
+					: preserveMemoryToolView(message, { ...message, content: [{ type: "text", text }] }),
+			truncated: false,
+		};
+	}
+	const marker = `\n\n${TRUNCATION_MARKER}; toolCallId=${message.toolCallId}; removed=${text.length - limit} characters; original remains in Session]\n\n`;
+	const preview = previewToolOutput(text, limit, marker, 0.7);
+	return {
+		message: preserveMemoryToolView(message, { ...message, content: [{ type: "text", text: preview }] }),
+		truncated: true,
+	};
 }
 
 const DIAGNOSTICS = [
@@ -98,41 +124,153 @@ export function previewToolOutput(text: string, limit: number, notice: string, h
 	return text.slice(0, prefix) + notice.slice(0, limit) + context + (suffix ? text.slice(-suffix) : "");
 }
 
+interface OutputOptions {
+	config: ContextToolOutputConfig;
+	compact?: boolean;
+	taskId?: string;
+	stored?: readonly StoredToolResult[];
+	channel?: "tool" | "host";
+	cwd?: string;
+}
+
+/** Produce a request-local view. Selection consumes these decisions without rendering individual results again. */
+export function processToolOutputs(input: readonly ContextMessage[], options: OutputOptions) {
+	const states = new Map<ContextMessage, ToolOutputState>();
+	let truncated = 0;
+	if (!options.config.enabled) return { messages: [...input], states, truncated };
+	const calls = new Map<string, string | null>();
+	const counts = new Map<string, number>();
+	for (const message of input) {
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type === "toolCall") calls.set(block.id, calls.has(block.id) ? null : block.name);
+			}
+		} else if (message.role === "toolResult") {
+			counts.set(message.toolCallId, (counts.get(message.toolCallId) ?? 0) + 1);
+		}
+	}
+	const sources = new Map<string, StoredToolResult | null>();
+	for (const item of options.stored ?? []) {
+		const id = item.message.toolCallId;
+		sources.set(id, sources.has(id) ? null : item);
+	}
+	const latestUser = input.findLastIndex(({ role }) => role === "user");
+	const limit = options.config.maximumTextCharacters;
+	const messages = input.map((message, index): ContextMessage => {
+		if (message.role !== "toolResult") return message;
+		const state: ToolOutputState = { representation: "original", retention: "optional", recoveryAvailable: false };
+		states.set(message, state);
+		const { toolCallId, toolName } = message;
+		const original = resultText(message.content);
+		if (original === undefined) return message;
+		if (calls.get(toolCallId) !== toolName || counts.get(toolCallId) !== 1) {
+			// An ambiguous issuer cannot authorize a reference. Redaction still applies to its text.
+			const view = ordinaryToolView(message, original, redactMemoryOutput(original, options.cwd)).message;
+			states.delete(message);
+			states.set(view, state);
+			return view;
+		}
+		const knowledge = isKnowledgeTool(toolName);
+		const candidate = sources.get(toolCallId);
+		const source =
+			candidate &&
+			candidate.message.timestamp === message.timestamp &&
+			candidate.message.toolName === toolName &&
+			(knowledge
+				? JSON.stringify(knowledgeResultReferences({ ...message, toolName })) ===
+					JSON.stringify(knowledgeResultReferences({ ...candidate.message, toolName }))
+				: original === candidate.text)
+				? candidate
+				: undefined;
+		const text = redactMemoryOutput(knowledge && source ? source.text : original, options.cwd);
+		const long = text.length > limit;
+		const bound = !!source && !!options.taskId;
+		const currentTurn = latestUser < 0 || index > latestUser;
+		const currentEvidence =
+			options.config.offload && currentTurn && (long || (!!options.taskId && isDiagnostic(message)));
+		const required = (long && bound) || currentEvidence;
+		const identity: Pick<ToolOutputProtection, "toolCallId" | "toolName" | "taskId" | "entryId"> = {
+			toolCallId,
+			toolName,
+			taskId: options.taskId,
+			entryId: source?.entryId,
+		};
+		const retrieval =
+			toolName === MEMORY_SEARCH_TOOL && source ? object(object(source.message.details)?.retrieval) : undefined;
+		// Memory renders structured evidence again at dispatch from currently authorized rows.
+		const structuredEvidence = retrieval !== undefined && Object.hasOwn(retrieval, "evidenceView");
+		let next = message;
+		if (bound && source && long && !structuredEvidence && options.config.offload && options.channel) {
+			const host = options.channel === "host";
+			const note = host
+				? `\n[Stored in this task's session with reference ${source.reference}.]\n`
+				: `\n[Stored in this task's session. Use ${CONTEXT_RESTORE} with reference ${source.reference}.]\n`;
+			if (knowledge || note.length <= limit) {
+				if (knowledge) {
+					// Knowledge reconstructs its own permitted text at the final source check.
+					const details = withKnowledgeHint(message.details, { reference: source.reference, host });
+					next = { ...message, details };
+				} else {
+					next = preserveMemoryToolView(message, {
+						...message,
+						content: [{ type: "text", text: previewToolOutput(text, limit, note, 0.5) }],
+					});
+				}
+				state.representation = "offloaded";
+				state.retention = "recoverable";
+				state.recoveryAvailable = true;
+				state.catalogEligible = !host && !currentTurn && !isDiagnostic(message) && toolName !== "finish_repair";
+				state.originalCharacters = text.length;
+				const expected = knowledge
+					? `${source.text}\n${knowledgePageHintText(source.reference, host)}`
+					: resultText(next.content)!;
+				state.protection = {
+					...identity,
+					reference: source.reference,
+					hostRestore: host,
+					textDigest: sourceDigest(expected),
+				};
+			}
+		}
+		if (!state.protection) {
+			const preserve = required || (options.compact && isDiagnostic(message));
+			// A Knowledge transcript contains opaque source IDs. Its policy alone materializes those bytes.
+			const view =
+				knowledge && bound
+					? { message, truncated: false }
+					: ordinaryToolView(message, original, text, preserve ? undefined : limit);
+			next = view.message;
+			if (view.truncated) {
+				state.representation = "truncated";
+				truncated++;
+			}
+			if (required) {
+				state.retention = "required";
+				state.protection = {
+					...identity,
+					textDigest: sourceDigest(knowledge && source ? source.text : resultText(next.content)!),
+				};
+			}
+		}
+		if (next !== message) {
+			states.delete(message);
+			states.set(next, state);
+		}
+		return next;
+	});
+	return { messages, states, truncated };
+}
+
 export function truncatePairedToolOutputs(
 	messages: readonly ContextMessage[],
 	maximumTextCharacters: number,
 	preserveDiagnostics = false,
 ): ToolOutputResult {
-	const callIds = collectToolCallIds(messages);
-	const resultCounts = new Map<string, number>();
-	for (const message of messages) {
-		if (message.role === "toolResult") {
-			resultCounts.set(message.toolCallId, (resultCounts.get(message.toolCallId) ?? 0) + 1);
-		}
-	}
-	let truncated = 0;
-	const next = messages.map((message): ContextMessage => {
-		if (
-			message.role !== "toolResult" ||
-			(preserveDiagnostics && isDiagnostic(message)) ||
-			!callIds.has(message.toolCallId) ||
-			resultCounts.get(message.toolCallId) !== 1 ||
-			message.content.some((block) => block.type !== "text")
-		) {
-			return message;
-		}
-		const originalText = message.content.map((block) => (block.type === "text" ? block.text : "")).join("\n");
-		const text = redactMemoryOutput(originalText);
-		if (text.length <= maximumTextCharacters)
-			return text === originalText
-				? message
-				: preserveMemoryToolView(message, { ...message, content: [{ type: "text", text }] });
-		const marker = `\n\n${TRUNCATION_MARKER}; toolCallId=${message.toolCallId}; removed=${text.length - maximumTextCharacters} characters; original remains in Session]\n\n`;
-		const shortened = previewToolOutput(text, maximumTextCharacters, marker, 0.7);
-		truncated += 1;
-		return preserveMemoryToolView(message, { ...message, content: [{ type: "text", text: shortened }] });
+	const { messages: view, truncated } = processToolOutputs(messages, {
+		config: { enabled: true, maximumTextCharacters },
+		compact: preserveDiagnostics,
 	});
-	return { messages: next, truncated };
+	return { messages: view, truncated };
 }
 
 export function isDiagnostic(message: Extract<ContextMessage, { role: "toolResult" }>): boolean {

@@ -1,4 +1,6 @@
 export type DocumentMimeType =
+	| "image/png"
+	| "image/jpeg"
 	| "text/markdown"
 	| "text/plain"
 	| "text/html"

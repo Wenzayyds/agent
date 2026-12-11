@@ -45,12 +45,31 @@ export function loadContextConfig(options: {
 	projectTrusted: boolean;
 }): LoadedContextConfig {
 	const config = structuredClone(DEFAULT_CONFIG);
+	if (options.projectTrusted) {
+		config.enabled = true;
+		config.mode = "select";
+		config.memoryInjection.enabled = true;
+	}
 	const sources: string[] = [];
 	const errors: string[] = [];
 	const paths = getEnhancedConfigPaths(options);
 	for (const path of [paths.global, paths.project]) {
 		if (!path || !existsSync(path)) continue;
 		const patch = readPatch(path, errors);
+		if (path !== paths.global && patch?.memoryInjection?.judgeEvidence === true) {
+			errors.push(`${path}: memoryInjection.judgeEvidence must be enabled in the global configuration`);
+			continue;
+		}
+		if (
+			path !== paths.global &&
+			patch?.memoryInjection &&
+			["periodRounds", "cooldownRounds", "maximumPeriodicQueries"].some((key) =>
+				Object.hasOwn(patch.memoryInjection!, key),
+			)
+		) {
+			errors.push(path + ": periodic memory settings require global configuration");
+			continue;
+		}
 		if (!patch) continue;
 		applyPatch(config, patch);
 		sources.push(path);
@@ -107,7 +126,7 @@ function readPatch(path: string, errors: string[]): ContextConfigPatch | undefin
 		path,
 		"toolOutput",
 		module.toolOutput,
-		{ enabled: "boolean", maximumTextCharacters: [500, 100_000], offload: "boolean", deduplicateReads: "boolean" },
+		{ enabled: "boolean", maximumTextCharacters: [500, 100_000], offload: "boolean", deduplicateReads: "boolean", referenceCatalogEntries: [0, 24], referenceCatalogCharacters: [120, 4000] },
 		errors,
 	) as Partial<ContextModuleConfig["toolOutput"]> | undefined;
 	const compaction = parseObject(path, "compaction", module.compaction, { enabled: "boolean" }, errors);
@@ -118,7 +137,11 @@ function readPatch(path: string, errors: string[]): ContextConfigPatch | undefin
 		module.memoryInjection,
 		{
 			enabled: "boolean",
+			judgeEvidence: "boolean",
 			maximumRecords: [1, 10],
+			periodRounds: [1, 100],
+			maximumPeriodicQueries: [1, 100],
+			cooldownRounds: [1, 100],
 			maximumTextCharacters: [500, 20_000],
 			readerTimeoutMs: [25, 5_000],
 		},

@@ -1,0 +1,44 @@
+{
+  "corpus": [
+    ["voice_store", "The audio transcription worker writes its final transcript to the transcripts-final bucket."],
+    ["voice_retry", "音频转写任务连续失败三次后会进入 voice-review 队列。"],
+    ["seat_expiry", "The seat allocator releases unclaimed reservations twelve minutes after checkout begins."],
+    ["seat_event", "座位预订被释放后，通知发往 seat-events 主题。"],
+    ["metrics_key", "The metrics ingester partitions gauge samples by device_serial."],
+    ["metrics_day", "指标写入进程只在星期二压缩归档分片。"],
+    ["travel_amount", "差旅预支超过 4200 元时需要复核。"],
+    ["travel_signers", "差旅预支的复核必须由两名不同的财务审核员签字。"],
+    ["address_fallback", "If an address lookup times out, the shipping label printer uses the last verified street address."],
+    ["label_copy", "When a shipping label is reprinted, its watermark reads COPY."],
+    ["map_order", "The map renderer orders tile jobs by zoom_level, then tile_x."],
+    ["map_store", "地图瓦片通过校验后保存在 tile-sealed 容器。"]
+  ],
+  "positive": [
+    ["s1", "音频转写完成后，最终的文字稿会写入哪个存储桶？", ["voice_store"]],
+    ["s2", "Which queue receives audio transcription tasks after repeated failures?", ["voice_retry"]],
+    ["s3", "开始结账后，未认领的座位预订要过多久才会被释放？", ["seat_expiry"]],
+    ["s4", "Which topic receives the notification when a seat reservation is released?", ["seat_event"]],
+    ["s5", "指标写入服务用哪个字段对仪表采样进行分区？", ["metrics_key"]],
+    ["s6", "On which weekday are the archived metric shards compacted?", ["metrics_day"]],
+    ["s7", "地址查询超时以后，运单打印机会采用哪个地址？", ["address_fallback"]],
+    ["s8", "运单重新打印时显示的水印文字是什么？", ["label_copy"]],
+    ["c1", "差旅预支超过多少元要复核，复核需要几个人签字？", ["travel_amount", "travel_signers"]],
+    ["c2", "What is the order of map tile jobs, and where are verified tiles stored?", ["map_order", "map_store"]]
+  ],
+  "near": [
+    ["n1", "运单打印机查询地址时，超时阈值设为多少秒？"],
+    ["n2", "最终的音频转写文字稿保存多少年后会删除？"],
+    ["n3", "座位预订释放事件的消息采用哪一种序列化格式？"],
+    ["n4", "How many copies of each archived metric shard does the compaction job keep?"],
+    ["n5", "地图瓦片通过校验时使用了哪种哈希算法？"],
+    ["n6", "Which currency exchange rate is used for a travel advance in a foreign currency?"]
+  ],
+  "far": [
+    ["f1", "海胆靠身体的哪个器官移动？"],
+    ["f2", "木工用哪种接头连接抽屉的两个侧板？"],
+    ["f3", "什么颜料混合能得到紫色？"],
+    ["f4", "Which clef is conventionally used for a cello’s low register?"],
+    ["f5", "What do bakers mean by proofing a loaf?"],
+    ["f6", "长笛是如何发出声音的？"]
+  ]
+}

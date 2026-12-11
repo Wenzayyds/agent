@@ -836,11 +836,12 @@ export class AgentSession {
 			const sourceMessages = withRequestSourceMessages(context.messages);
 			let projection = this._extensionRunner.applyModelRequestPolicy("dispatch", sourceMessages);
 			if (
-				projection.beforeSend &&
+				(projection.beforeSend || projection.checkPayload) &&
 				(!supportsDisclosureCheck(model.api, model.baseUrl) ||
 					this._modelRuntime.getRegisteredProviderConfig(model.provider)?.streamSimple ||
 					this._modelRuntime.getRegisteredNativeProvider(model.provider))
 			) {
+				if (projection.checkPayload) throw new Error("Selected adapter cannot validate the protected request payload");
 				// An adapter without a guarded handoff may still process the independent transcript.
 				const safe = this._extensionRunner.applyModelRequestPolicy("derived", sourceMessages);
 				projection = {
@@ -871,18 +872,35 @@ export class AgentSession {
 							}),
 						};
 			const check = projection.beforeSend;
+			const checkPayload = projection.checkPayload;
+			// Faux consumes the in-memory context directly. HTTP adapters call onPayload before the guarded handoff.
+			let finalPayload: unknown =
+				checkPayload && model.api.startsWith("faux:") && model.baseUrl === "http://localhost:0"
+					? { context: messages }
+					: undefined;
 			const stream =
-				projection.isolateTransport || check
+				projection.isolateTransport || check || checkPayload
 					? send(model, messages, {
 							...options,
 							cacheRetention: "none",
 							transport: "sse",
-							...(check
+							...(checkPayload && {
+								onPayload: async (payload, actualModel) => {
+									finalPayload = await this._extensionRunner.withCheckedProviderPayload(
+										payload,
+										(candidate) => checkPayload(candidate, actualModel.api),
+										() => options?.onPayload?.(payload, actualModel),
+									);
+									return finalPayload;
+								},
+							}),
+							...(check || checkPayload
 								? {
-										beforeSend: () => {
-											options?.beforeSend?.();
-											check();
-										},
+										beforeSend: Object.assign((actualPayload?: unknown) => {
+											options?.beforeSend?.(actualPayload);
+											check?.();
+											checkPayload?.(actualPayload ?? finalPayload, model.api);
+										}, { requiresFinalPayload: !!checkPayload || options?.beforeSend?.requiresFinalPayload === true }),
 									}
 								: {}),
 						})

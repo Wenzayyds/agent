@@ -7,17 +7,17 @@ import {
 	type MemoryAccess,
 	memoryReferences,
 	object,
-	preserveMemoryToolView,
 	resultText,
 	sourceDigest,
 } from "../memory/disclosure.ts";
 import { renderMemoryToolResult } from "../memory/interaction.ts";
 import { redactMemoryOutput } from "../memory/output-safety.ts";
 import type { ContextMessage } from "./contracts.ts";
-import { CONTEXT_RESTORE, independentMemoryResults, type PageReference } from "./source-history.ts";
-import { collectToolCallIds, previewToolOutput } from "./tool-output.ts";
+import { CONTEXT_RESTORE, independentMemoryResults, type PageReference, resultKey } from "./source-history.ts";
+import { knowledgeOnlyPaging } from "./source-registry.ts";
 
-export const CONTEXT_ORIGIN = "pi-enhanced-context-origin";
+import { originOf, referenceFor, referenceIndex } from "./reference-index.ts";
+export { CONTEXT_ORIGIN } from "./reference-index.ts";
 export { CONTEXT_RESTORE } from "./source-history.ts";
 export const MAX_RESTORE_CHARACTERS = 4_000;
 
@@ -38,103 +38,137 @@ export function contextOrigin(
 }
 
 type ContextScope = Pick<ExtensionContext, "cwd" | "isProjectTrusted" | "sessionManager">;
-function storedResults(ctx: ContextScope, taskId: string, access?: MemoryAccess) {
-	if (!ctx.isProjectTrusted() || !ctx.sessionManager.getSessionFile()) return [];
+export interface StoredToolResult {
+	reference: string;
+	entryId: string;
+	message: Result;
+	text: string;
+}
+
+function currentResultText(
+	ctx: ContextScope,
+	message: Result,
+	access: MemoryAccess | undefined,
+	independent: (message: Result) => boolean,
+) {
+	if (knowledgeOnlyPaging.has(ctx.sessionManager) && !isKnowledgeTool(message.toolName)) return;
+	if (message.toolName === MEMORY_SEARCH_TOOL) {
+		const references = memoryReferences(message.details);
+		if (access && references?.length) {
+			const rows = references.flatMap((reference) => access.read(reference) ?? []);
+			if (rows.length === references.length)
+				return renderMemoryToolResult(rows, ctx.cwd, object(message.details)?.retrieval);
+		}
+	} else if (isKnowledgeTool(message.toolName)) {
+		if (access) return currentKnowledgePageText(ctx as ExtensionContext, message);
+	} else if (independent(message)) {
+		return resultText(message.content);
+	}
+}
+
+/** Resolve the active ancestry from raw history. A last-wins lookup cannot prove identity. */
+function verifiedActiveBranch(session: ContextScope["sessionManager"]) {
+	const entries = new Map<string, ReturnType<typeof session.getEntries>[number] | null>();
+	for (const entry of session.getEntries()) {
+		entries.set(entry.id, entries.has(entry.id) ? null : entry);
+	}
+	const branch = [];
+	const seen = new Set<string>();
+	for (let id = session.getLeafId(); id !== null; ) {
+		const entry = entries.get(id);
+		if (!entry || seen.has(id)) return undefined;
+		seen.add(id);
+		branch.push(entry);
+		id = entry.parentId;
+	}
+	return branch.reverse();
+}
+
+export function storedResults(
+	ctx: ContextScope,
+	taskId: string,
+	access?: MemoryAccess,
+	onlyReference?: string,
+): StoredToolResult[] {
+	const session = ctx.sessionManager;
+	if (!ctx.isProjectTrusted() || !session.getSessionFile() || (access && access.task?.taskId !== taskId)) return [];
 	const root = realpathSync.native(ctx.cwd);
-	if (root !== realpathSync.native(ctx.sessionManager.getCwd())) return [];
-	const origins = new Map<string, NonNullable<ReturnType<typeof contextOrigin>>>();
-	const results: { reference: string; message: Result; text: string }[] = [];
+	if (root !== realpathSync.native(session.getCwd())) return [];
+	const index = referenceIndex(session, root);
+	const results: StoredToolResult[] = [];
+	if (index && !index.requiresHistoryScan) {
+		const target = onlyReference && index.candidates.get(onlyReference);
+		const candidates = onlyReference ? (target ? [target] : []) : index.candidates.values();
+		for (const candidate of candidates) {
+			const originEntry = session.getEntry(candidate.originId);
+			const origin = originOf(originEntry);
+			const entry = session.getEntry(candidate.entryId);
+			if (
+				!origin ||
+				origin.taskId !== taskId ||
+				entry?.type !== "message" ||
+				entry.message.role !== "toolResult" ||
+				originEntry?.parentId !== candidate.originParentId ||
+				entry.parentId !== candidate.resultParentId ||
+				resultKey(entry.message) !== candidate.resultKey ||
+				!index.branchIds.has(entry.id) ||
+				!index.branchIds.has(candidate.originId) ||
+				(origin.taskBranchId && !index.branchIds.has(origin.taskBranchId))
+			)
+				continue;
+			const message = entry.message;
+			if (
+				typeof origin.digest !== "string" ||
+				message.toolName !== origin.toolName ||
+				message.toolCallId !== origin.toolCallId ||
+				referenceFor(root, session.getSessionId(), taskId, entry.id, origin.digest) !== candidate.reference
+			)
+				continue;
+			const text = currentResultText(ctx, message, access, (result) => index.independent(ctx, result));
+			if (text !== undefined && sourceDigest(text) === origin.digest)
+				results.push({ reference: candidate.reference, entryId: entry.id, message, text });
+		}
+		return results;
+	}
+
+	// An invalid index and an older host both require a fresh, unambiguous active chain.
+	const branch = verifiedActiveBranch(session);
+	if (!branch) return [];
+	const branchIds = new Set(branch.map(({ id }) => id));
+	const origins = new Map<string, NonNullable<ReturnType<typeof originOf>>>();
 	const independentKnowledge = independentContextResults(ctx);
 	const independentMemory = independentMemoryResults(ctx);
-	const branch = ctx.sessionManager.getBranch();
-	const branchIds = new Set(branch.map(({ id }) => id));
 	for (const entry of branch) {
-		if (entry.type === "custom" && entry.customType === CONTEXT_ORIGIN) {
-			const origin = entry.data as ReturnType<typeof contextOrigin>;
-			if (origin && typeof origin.toolCallId === "string") origins.set(origin.toolCallId, origin);
-			continue;
-		}
+		const originData = originOf(entry);
+		if (originData) origins.set(originData.toolCallId, originData);
 		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
 		const message = entry.message;
 		const origin = origins.get(message.toolCallId);
 		origins.delete(message.toolCallId);
 		if (
 			origin?.taskId !== taskId ||
+			typeof origin.digest !== "string" ||
 			origin.toolName !== message.toolName ||
 			(origin.taskBranchId && !branchIds.has(origin.taskBranchId))
 		)
 			continue;
-		if (access && access.task?.taskId !== taskId) continue;
-		let text: string | undefined;
-		if (message.toolName === MEMORY_SEARCH_TOOL) {
-			const references = memoryReferences(message.details);
-			if (access && references?.length) {
-				const rows = references.flatMap((reference) => access.read(reference) ?? []);
-				if (rows.length === references.length)
-					text = renderMemoryToolResult(rows, ctx.cwd, object(message.details)?.retrieval);
-			}
-		} else if (isKnowledgeTool(message.toolName)) {
-			if (access) text = currentKnowledgePageText(ctx as ExtensionContext, message);
-		} else if (independentKnowledge(message) && independentMemory(message)) {
-			text = resultText(message.content);
-		}
-		if (text === undefined || sourceDigest(text) !== origin.digest) continue;
-		const reference = `v1:${sourceDigest(JSON.stringify([root, ctx.sessionManager.getSessionId(), taskId, entry.id, origin.digest]))}`;
-		results.push({ reference, message, text });
+		const reference = referenceFor(root, session.getSessionId(), taskId, entry.id, origin.digest);
+		if (onlyReference && onlyReference !== reference) continue;
+		const text = currentResultText(
+			ctx,
+			message,
+			access,
+			(result) => independentKnowledge(result) && independentMemory(result),
+		);
+		if (text !== undefined && sourceDigest(text) === origin.digest)
+			results.push({ reference, entryId: entry.id, message, text });
 	}
 	return results;
 }
-
 export function contextReferences(ctx: ContextScope, taskId: string): string[] {
 	return storedResults(ctx, taskId)
 		.slice(-20)
 		.map(({ reference }) => reference);
-}
-
-export function offloadProjection(
-	messages: readonly ContextMessage[],
-	ctx: ExtensionContext,
-	taskId: string,
-	limit: number,
-	hostRestores = false,
-	access?: MemoryAccess,
-) {
-	const offloaded = new Set<string>();
-	const calls = collectToolCallIds(messages);
-	const results = new Map<string, number>();
-	for (const message of messages) {
-		if (message.role === "toolResult") results.set(message.toolCallId, (results.get(message.toolCallId) ?? 0) + 1);
-	}
-	const stored = new Map(storedResults(ctx, taskId, access).map((item) => [item.message.toolCallId, item]));
-	const view = messages.map((message): ContextMessage => {
-		if (message.role !== "toolResult" || !calls.has(message.toolCallId) || results.get(message.toolCallId) !== 1)
-			return message;
-		const original = stored.get(message.toolCallId);
-		if (original && isKnowledgeTool(message.toolName) && original.text.length > limit) {
-			return { ...message, details: { ...object(message.details), contextPageHint: original.reference } } as Result;
-		}
-		if (
-			!original ||
-			original.text.length <= limit ||
-			message.toolName !== original.message.toolName ||
-			resultText(message.content) !== original.text
-		)
-			return message;
-		const text = redactMemoryOutput(original.text, ctx.cwd);
-		if (text.length <= limit)
-			return preserveMemoryToolView(message, { ...message, content: [{ type: "text", text }] });
-		const note = hostRestores
-			? `\n[Stored in this task's session with reference ${original.reference}.]\n`
-			: `\n[Stored in this task's session. Use ${CONTEXT_RESTORE} with reference ${original.reference}.]\n`;
-		if (note.length > limit) return message;
-		const preview = previewToolOutput(text, limit, note, 0.5);
-		offloaded.add(message.toolCallId);
-		return preserveMemoryToolView(message, {
-			...message,
-			content: [{ type: "text", text: preview }],
-		});
-	});
-	return { messages: view, offloaded };
 }
 
 export function restoreContextPage(
@@ -155,7 +189,7 @@ export function restoreContextPage(
 		limit > MAX_RESTORE_CHARACTERS
 	)
 		throw new Error("Invalid context reference or page range");
-	const stored = storedResults(ctx, taskId, access).find((entry) => entry.reference === reference);
+	const stored = storedResults(ctx, taskId, access, reference)[0];
 	if (!stored) throw new Error("Context reference is unavailable in this task and session");
 	const text = redactMemoryOutput(stored.text, ctx.cwd);
 	if (offset >= text.length) throw new Error("Context offset is outside the stored result");

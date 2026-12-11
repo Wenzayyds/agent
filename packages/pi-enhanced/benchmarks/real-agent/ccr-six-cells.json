@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "scope": "Single-agent CCR explicit strategy comparison",
+  "source": "independent-evaluation-tasks.ts",
+  "independentGrader": "agent-evaluation.ts#gradeIndependent",
+  "dockerImage": "sha256:309133b814f07b1ec715984cdaf5c35f26cf1e0500bc85732442b69af5ca753f",
+  "cases": [
+    {
+      "id": "page-buckets",
+      "prompt": "Return the number of pages needed to store the supplied item count, rounding partial pages up. An empty collection needs zero pages. Run the available public tests to verify the final change.",
+      "files": {
+        "app.py": "a57e388cfd5ecb083eefbe72b1177dc8f90ec3dae994f9e22d199e111a51525f"
+      },
+      "publicTarget": "test_public.py",
+      "publicTest": "from app import evaluate\n\ndef test_public():\n    assert evaluate(9) == 2\n",
+      "publicSha256": "05f0e807e1a7cf6c553849bbc6ade0c58e08cd4e0ba040b161d9b1f854cab1ea",
+      "hiddenSha256": "85b85bb66bd5736030ec36f9d17f0598cac1961ba22b98800fabceac3b97b0aa"
+    },
+    {
+      "id": "meter-adapter",
+      "prompt": "Expose as_meters instead of to_meters in converter.py and migrate the app caller. Preserve the conversion and support fractional values. Run the available public tests to verify the final change.",
+      "files": {
+        "app.py": "61f70dda609312c4aa77a013a92e4754fe925f5abc2e317e4a7ca8fdfd60c661",
+        "converter.py": "42fe77ecf3d0e655a17ab1d2d0e6dd375e356a6a03e903602da414f6b0274882"
+      },
+      "publicTarget": "test_public.py",
+      "publicTest": "from app import evaluate\n\ndef test_public():\n    from converter import as_meters\n    assert as_meters(250) == evaluate(250) == 2.5\n",
+      "publicSha256": "d46b408ecc3ccd12750dc122240ba03bb6d99aa9a04e5ea556c8389507899cc4",
+      "hiddenSha256": "05ea97cd255a4026a328c44df85460b0eb3ed1e512dc92977e9216150b544237"
+    }
+  ],
+  "strategies": [
+    {
+      "name": "Flash Only",
+      "model": "DeepSeek/deepseek-flash"
+    },
+    {
+      "name": "Pro Only",
+      "model": "DeepSeek/deepseek-v4-pro"
+    },
+    {
+      "name": "Auto",
+      "initial": "DeepSeek/deepseek-flash",
+      "switchTo": "DeepSeek/deepseek-v4-pro",
+      "confirmation": "approve sole policy-eligible switch when budget and evidence still valid"
+    }
+  ],
+  "protocol": {
+    "order": "case order then strategy order",
+    "freshWorkspaceAndLedger": true,
+    "network": "only trusted CCR transport, Docker test network none",
+    "tools": [
+      "read",
+      "find",
+      "grep",
+      "ls",
+      "edit",
+      "write",
+      "run_tests"
+    ],
+    "editableFiles": "case.files only",
+    "publicTestsReadOnly": true,
+    "hiddenSuite": "separate read-only Docker tests for contract and regression from exported source",
+    "noModelRetry": true,
+    "noManufacturedFailures": true,
+    "stopOnBudgetOrUnknownDelivery": true,
+    "oneRunPerCell": true,
+    "authorization": "separate approval required before live use"
+  },
+  "limitsPerCell": {
+    "tier": "standard",
+    "tokens": 30000,
+    "requests": 8,
+    "usd": 0.03,
+    "outputPerRequest": 512,
+    "deadlineMs": 180000,
+    "pytestRuns": 3,
+    "pytestTimeoutMs": 30000,
+    "pytestTotalMs": 90000
+  },
+  "upperBounds": {
+    "cells": 6,
+    "requests": 48,
+    "tokens": 180000,
+    "usd": 0.18
+  },
+  "evidence": [
+    "source/pre/post digests",
+    "actual upstream model IDs, request sequence and usage receipts",
+    "SQLite limits, deadline, reservations and committed cost",
+    "pytest targets, collection, revision and outcomes",
+    "decision reason, predicted budget and confirmation or denial",
+    "matched failed tool output observed by Pro",
+    "last verified and exported revision hashes",
+    "independent contract/regression results, missing outcomes explicit"
+  ]
+}

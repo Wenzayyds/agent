@@ -27,11 +27,11 @@ function tempDir(): string {
 	return path;
 }
 
-function enableMemory(agentDir: string): void {
+function enableMemory(agentDir: string, enabled = true): void {
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(
 		join(agentDir, ENHANCED_CONFIG_FILE),
-		`${JSON.stringify({ modules: { memory: { enabled: true } } }, null, 2)}\n`,
+		`${JSON.stringify({ modules: { memory: { enabled } } }, null, 2)}\n`,
 	);
 }
 
@@ -119,7 +119,7 @@ describe("P2-6 Memory commands and read-only model tool", () => {
 		{ enabled: true, trusted: false },
 	])("keeps only status and does not open storage when enabled=$enabled trusted=$trusted", async (options) => {
 		const agentDir = join(tempDir(), "agent");
-		if (options.enabled) enableMemory(agentDir);
+		enableMemory(agentDir, options.enabled);
 		const harness = await createHarness({
 			initialActiveToolNames: [],
 			extensionFactories: [createMemoryExtension({ agentDir })],
@@ -175,6 +175,30 @@ describe("P2-6 Memory commands and read-only model tool", () => {
 				expect(entry?.verifications).toHaveLength(1);
 			}
 		}
+	});
+
+	it("supersedes the current language through the ordinary confirm command", async () => {
+		const { harness, fixture, service } = await setupReady();
+		fixture.selects.push("decision");
+		fixture.inputs.push("Use Python", "owner", "language", "Python");
+		fixture.confirms.push(true);
+		await invoke(harness, "enhanced-memory-save", "--type preference");
+		const [python] = await service.search({ text: "", preferenceKey: "language" });
+		const go = await service.saveCandidate({ kind: "decision", type: "preference", content: "Use Go",
+			source: { type: "user", ref: "owner" }, metadata: { category: "preference", subjectKey: "language" }, data: { value: "Go" } });
+		fixture.confirms.push(true);
+		await invoke(harness, "enhanced-memory-confirm", `${go.id} ${go.revision}`);
+		expect((await service.get(python!.id))?.status).toBe("stale");
+		expect(await service.getVisible(python!.id)).toBeNull();
+		const latest = (await service.getVisible(go.id))!;
+		expect(latest.data?.value).toBe("Go");
+		fixture.inputs.push("Use Rust","Rust");
+		await invoke(harness,"enhanced-memory-update",`${latest.id} ${latest.revision} user preference changed`);
+		const changed = (await service.get(go.id))!;
+		expect(changed.status).toBe("candidate");
+		fixture.confirms.push(true);
+		await invoke(harness,"enhanced-memory-confirm",`${changed.id} ${changed.revision}`);
+		expect(await service.getVisible(go.id)).toMatchObject({content:"Use Rust",data:{value:"Rust"}});
 	});
 
 	it("runs save, confirm, search, review, Recall, and Core operations through existing services", async () => {
@@ -440,9 +464,11 @@ describe("P2-6 ScopedMemoryReader broker", () => {
 				result = requestScopedMemoryReader(pi.events, ctx, 20);
 			});
 		};
+		const agentDir = tempDir();
+		enableMemory(agentDir, false);
 		const harness = await createHarness({
 			initialActiveToolNames: [],
-			extensionFactories: [createMemoryExtension({ agentDir: join(tempDir(), "agent") }), peer],
+			extensionFactories: [createMemoryExtension({ agentDir }), peer],
 		});
 		harnesses.push(harness);
 		harness.settingsManager.setProjectTrusted(true);

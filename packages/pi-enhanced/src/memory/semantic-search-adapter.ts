@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { AnswerEvidence } from "./answer-evidence.ts";
 import type { MemoryIntelligenceConfig } from "./config.ts";
 import {
 	type MemoryIntelligenceStatus,
@@ -110,26 +111,35 @@ export class SemanticSearchAdapter {
 			const topK = Math.max(requestedLimit, this.config.semanticCandidates);
 			let semantic: MemoryRecord[];
 			if (this.vectorSync) {
-				const candidates = await this.vectorSync.search(query, types, topK);
-				const records = await Promise.all(
-					candidates.map(async (candidate) => {
-						const row = await this.service.getVisible(candidate.memoryId, query.visibility);
-						return row && matchesIndexedRevision(row, candidate) && matchesMemoryQuery(row, query)
-							? { record: row, score: candidate.score }
-							: null;
-					}),
-				);
-				semantic = rankByAge(
-					records.filter((hit) => hit !== null),
-					this.config.halfLifeDays,
-					Date.now(),
-				);
+				const records: Array<{ record: MemoryRecord; score: number }> = [];
+				await this.vectorSync.search(query, types, topK, async (hit) => {
+					const row = await this.service.getVisible(hit.memoryId, query.visibility);
+					if (!row || !matchesIndexedRevision(row, hit) || !matchesMemoryQuery(row, query)) return false;
+					records.push({ record: row, score: hit.score });
+					return true;
+				});
+				semantic = rankByAge(records, this.config.halfLifeDays, Date.now());
 				if (!semantic.length && lexical.length && this.service.vectorOutbox.stats().failed)
 					throw new MemoryWorkerError("vector-sync-pending", "Vector sync is awaiting retry");
 			} else {
 				const run = this.legacySearch.then(() => this.semanticSearch(query, topK));
 				this.legacySearch = run.catch(() => undefined);
 				semantic = await run;
+			}
+			if (query.automatic) {
+				const literal = new Set(lexical.map((row) => row.id));
+				const supported = await this.vectorSync?.supportedForInjection(
+					query.originalQuestion ?? query.text,
+					semantic.filter((row) => !literal.has(row.id)),
+				);
+				const relevant = new Set([...literal, ...(supported ?? []).map((row) => row.id)]);
+				semantic = semantic.filter((row) => relevant.has(row.id));
+				// Preserve lexical slots and episodic age ranking. Apply disclosure ranking to dense facts.
+				const facts = (supported ?? []).filter((row) => memoryTypeOf(row) === "semantic");
+				let nextFact = 0;
+				semantic = semantic.map((row) =>
+					!literal.has(row.id) && memoryTypeOf(row) === "semantic" ? facts[nextFact++] : row,
+				);
 			}
 			const routed = lexical.filter((row) => !VECTOR_MEMORY_TYPES.some((type) => type === memoryTypeOf(row)));
 			if (this.config.mode === "semantic") {
@@ -178,10 +188,17 @@ export class SemanticSearchAdapter {
 	): Promise<MemoryRecord[]> {
 		const seen = new Set<string>();
 		const result: MemoryRecord[] = [];
+		const evidence =
+			query.automatic && !query.preferenceKey ? new AnswerEvidence(query.originalQuestion ?? query.text) : undefined;
 		for (const observed of orderMemoryResults(records, query.order)) {
 			if (seen.has(observed.id)) continue;
 			const row = await this.service.getVisible(observed.id, query.visibility);
-			if (row && sameMemoryRevision(observed, row) && matchesMemoryQuery(row, query)) {
+			if (
+				row &&
+				sameMemoryRevision(observed, row) &&
+				matchesMemoryQuery(row, query) &&
+				(!evidence || evidence.accepts(row, result[0]))
+			) {
 				result.push(row);
 				seen.add(row.id);
 			}
@@ -308,7 +325,7 @@ function rankByAge(
 	for (const hit of hits) {
 		const ageMs = Math.max(0, now - hit.record.createdAt);
 		// Only positive similarity is evidence of relevance. Aging a negative score would promote it.
-		if (hit.score > 0) hit.score *= 2 ** (-ageMs / halfLifeMs);
+		if (hit.score > 0 && memoryTypeOf(hit.record) === "episodic") hit.score *= 2 ** (-ageMs / halfLifeMs);
 	}
 	return hits.sort((a, b) => b.score - a.score).map((hit) => hit.record);
 }

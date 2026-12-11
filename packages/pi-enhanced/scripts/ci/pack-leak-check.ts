@@ -22,6 +22,6 @@ const contentLeaks = paths.filter((path) => {
 	return secretPatterns.some((pattern) => pattern.test(content));
 });
 if (contentLeaks.length) throw new Error(`Pack contains secret-like content: ${contentLeaks.join(", ")}`);
-for (const required of ["extensions/mcp-policy.ts", "extensions/memory.ts", "extensions/context.ts", "extensions/task-manager.ts", "extensions/sandbox.ts", "src/sandbox/broker.ts", "benchmarks/real-agent/run-real-agent.ts", "scripts/data-management.ts"])
+for (const required of ["dist/run-a2a-test-agent.mjs", "extensions/mcp-policy.ts", "extensions/memory.ts", "extensions/context.ts", "extensions/task-manager.ts", "extensions/sandbox.ts", "src/sandbox/broker.ts", "benchmarks/real-agent/run-real-agent.ts", "scripts/data-management.ts"])
 	if (!paths.includes(required)) throw new Error(`Pack is missing ${required}`);
 process.stdout.write(`${JSON.stringify({ status: "passed", entries: report[0]?.entryCount, bytes: report[0]?.size, forbidden: 0, contentLeaks: 0 })}\n`);

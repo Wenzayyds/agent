@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { DurableBudget } from "../../benchmarks/real-agent/budget-persistence.ts";
-import { startBudgetGateway, type BudgetGatewayOptions } from "../../benchmarks/real-agent/budget-gateway.ts";
+import { startBudgetGateway, type BudgetGatewayOptions, type RunningBudgetGateway } from "../../benchmarks/real-agent/budget-gateway.ts";
 
 const options = JSON.parse(process.argv[2]) as BudgetGatewayOptions;
 try {
@@ -20,8 +21,16 @@ try {
 		process.send!({ stage: "prepared" });
 		await new Promise<void>(() => { setInterval(() => {}, 1000); });
 	}
-	const gateway = await startBudgetGateway(options);
-	process.send!({ url: gateway.url, deadlineAt: gateway.deadlineAt, status: gateway.status() });
+	const permit = process.argv[3] === "dispatch-permit" ? randomUUID() : undefined;
+	let used = false;
+	const gateway: RunningBudgetGateway = await startBudgetGateway({
+		...options,
+		...(permit && { dispatchCheck: (offered) => offered === permit && !used ? (model, body, identity) => {
+			used = true;
+			gateway.assertDispatch(permit, model, body, identity);
+		} : undefined }),
+	});
+	process.send!({ url: gateway.url, deadlineAt: gateway.deadlineAt, status: gateway.status(), permit });
 	process.on("message", async (command) => {
 		if (command === "status") process.send!({ status: gateway.status() });
 		if (command === "close") {

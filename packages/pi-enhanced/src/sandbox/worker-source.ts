@@ -98,7 +98,7 @@ async function walk(root, limit) {
   return found;
 }
 
-async function atomicWrite(absolute, content) {
+async function atomicWrite(absolute, content, createOnly) {
   const parent = path.dirname(absolute);
   await fsp.mkdir(parent, { recursive: true });
   await assertRealInside(parent);
@@ -111,7 +111,8 @@ async function atomicWrite(absolute, content) {
   const temporary = path.join(parent, '.pi-sandbox-' + crypto.randomUUID());
   try {
     await fsp.writeFile(temporary, content, { encoding: 'utf8', flag: 'wx' });
-    await fsp.rename(temporary, absolute);
+    if (createOnly) await fsp.link(temporary, absolute);
+    else await fsp.rename(temporary, absolute);
   } finally {
     await fsp.rm(temporary, { force: true }).catch(() => {});
   }
@@ -145,7 +146,12 @@ async function operate(request) {
     case 'write_file': {
       const item = await target(args.path, { mayNotExist: true });
       if (typeof args.content !== 'string' || Buffer.byteLength(args.content, 'utf8') > MAX_FILE_BYTES) fail('SANDBOX_CONTENT_TOO_LARGE');
-      await atomicWrite(item.absolute, args.content);
+      if (args.expectedHash != null) {
+        const before = await fsp.lstat(item.absolute);
+        if (!before.isFile() || before.nlink !== 1 || before.size > MAX_FILE_BYTES ||
+            digest(await fsp.readFile(item.absolute)) !== args.expectedHash) fail('SANDBOX_APPROVED_VERSION_CHANGED');
+      }
+      await atomicWrite(item.absolute, args.content, args.expectedHash === null);
       return { bytes: Buffer.byteLength(args.content, 'utf8'), sha256: digest(args.content) };
     }
     case 'exists': {

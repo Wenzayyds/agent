@@ -15,17 +15,17 @@ function tempDir(): string {
 	return path;
 }
 
-function enableMemory(agentDir: string): void {
+function enableMemory(agentDir: string, enabled = true): void {
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(
 		join(agentDir, ENHANCED_CONFIG_FILE),
-		`${JSON.stringify({ modules: { memory: { enabled: true } } }, null, 2)}\n`,
+		`${JSON.stringify({ modules: { memory: { enabled } } }, null, 2)}\n`,
 	);
 }
 
 async function setup(options: { enabled: boolean; trusted: boolean }) {
 	const agentDir = join(tempDir(), "agent");
-	if (options.enabled) enableMemory(agentDir);
+	enableMemory(agentDir, options.enabled);
 	const harness = await createHarness({
 		initialActiveToolNames: [],
 		extensionFactories: [createMemoryExtension({ agentDir })],

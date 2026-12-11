@@ -19,6 +19,19 @@ const formats = new Map<string, DocumentMimeType>([
 	[".pdf", "application/pdf"],
 ]);
 
+// Directory imports retain their existing scope. Code is imported only when the user selects the file.
+const codeExtensions = new Set(
+	"py ts tsx js jsx mjs cjs java kt go rs c h cpp hpp cs rb php swift scala sh ps1 sql css vue svelte json yaml yml toml xml csv".split(
+		" ",
+	),
+);
+function selectedFormat(path: string) {
+	const extension = extname(path).toLowerCase();
+	if (extension === ".png") return "image/png";
+	if (extension === ".jpg" || extension === ".jpeg") return "image/jpeg";
+	return formats.get(extension) ?? (codeExtensions.has(extension.slice(1)) ? "text/plain" : undefined);
+}
+
 function pathParts(target: string): string[] {
 	if (target.length > 2_048) throw new KnowledgeDocumentError("invalid-path");
 	const parts = target.split(/[/\\]/u);
@@ -82,7 +95,7 @@ export async function discoverDocumentSources(
 		const canonical = await approvedRoot(root);
 		const selection = await inspectSource(canonical, parts);
 		if (selection.stat.isFile()) {
-			if (!formats.has(extname(selection.path).toLowerCase())) {
+			if (!selectedFormat(selection.path)) {
 				throw new KnowledgeDocumentError("unsupported-format");
 			}
 			return [parts.join("/")];
@@ -131,7 +144,7 @@ export async function readDocumentSource(
 		if (!selected.stat.isFile() || selected.stat.nlink !== 1) {
 			throw new KnowledgeDocumentError("invalid-path", "Choose a regular file without additional hard links");
 		}
-		const mimeType = formats.get(extname(selected.path).toLowerCase());
+		const mimeType = selectedFormat(selected.path);
 		if (!mimeType) throw new KnowledgeDocumentError("unsupported-format");
 		if (selected.stat.size > MAX_DOCUMENT_BYTES) throw new KnowledgeDocumentError("limit-exceeded");
 		const flags =

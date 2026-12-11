@@ -3,16 +3,18 @@ import { getEnhancedConfigPaths } from "../shared/config.ts";
 import type { RetrievalMode } from "./service.ts";
 
 export type KnowledgeState = "disabled" | "blocked" | "enabled" | "invalid-config";
-type KnowledgeConfig = { state: KnowledgeState; mode: RetrievalMode; qdrantEndpoint: string; rerank?: boolean };
+export type KnowledgeConfig = { state: KnowledgeState; mode: RetrievalMode; qdrantEndpoint: string; rerank?: boolean };
 
 export function loadKnowledgeConfig(options: {
 	agentDir: string;
 	cwd: string;
 	projectTrusted: boolean;
+	// Desktop attachments are opt-in by file selection. Explicit module settings still take precedence.
+	defaultEnabled?: boolean;
 }): KnowledgeConfig {
 	const paths = getEnhancedConfigPaths(options);
 	const config: KnowledgeConfig = { state: "disabled", mode: "lexical", qdrantEndpoint: "http://127.0.0.1:6333" };
-	let enabled = false;
+	let enabled = options.defaultEnabled === true;
 	for (const path of [paths.global, paths.project]) {
 		if (!path) continue;
 		try {

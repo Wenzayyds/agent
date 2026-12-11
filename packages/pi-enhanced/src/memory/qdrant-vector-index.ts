@@ -42,6 +42,7 @@ export interface VectorQuery {
 	occurredAfter?: number;
 	occurredBefore?: number;
 	limit: number;
+	offset?: number;
 	now?: number;
 }
 
@@ -141,6 +142,7 @@ export class QdrantVectorIndex implements MemoryVectorIndex {
 		const now = query.now ?? Date.now();
 		const result = await this.index.search(query.vector, {
 			limit: query.limit,
+			offset: query.offset,
 			filter: {
 				must: [
 					...this.scopeFilter(query.projectId),

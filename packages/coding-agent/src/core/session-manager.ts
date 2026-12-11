@@ -259,7 +259,7 @@ export type ReadonlySessionManager = Pick<
 	| "getEntries"
 	| "getTree"
 	| "getSessionName"
->;
+> & Partial<Pick<SessionManager, "getHistoryState" | "getEntryAt" | "getToolResultEntryIds">>;
 
 function createSessionId(): string {
 	return uuidv7();
@@ -281,6 +281,18 @@ function generateId(byId: { has(id: string): boolean }): string {
 	}
 	// Fallback to full UUID if somehow we have collisions
 	return randomUUID();
+}
+
+function addIndexId(index: Map<string, string[]>, key: string, id: string): void {
+	const ids = index.get(key);
+	if (ids) ids.push(id);
+	else index.set(key, [id]);
+}
+
+function resultCallId(entry: SessionEntry | undefined): string | undefined {
+	if (entry?.type !== "message" || entry.message?.role !== "toolResult") return undefined;
+	const id = entry.message.toolCallId;
+	return typeof id === "string" && id.length > 0 ? id : undefined;
 }
 
 /** Migrate v1 → v2: add id/parentId tree structure. Mutates in place. */
@@ -993,6 +1005,10 @@ export class SessionManager {
 	private flushed: boolean = false;
 	private fileEntries: FileEntry[] = [];
 	private byId: Map<string, SessionEntry> = new Map();
+	private readonly childrenByParent = new Map<string, string[]>();
+	private readonly rootEntryIds: string[] = [];
+	private readonly toolResultsByCallId = new Map<string, string[]>();
+	private historyGeneration = 0;
 	private labelsById: Map<string, string> = new Map();
 	private labelTimestampsById: Map<string, string> = new Map();
 	private leafId: string | null = null;
@@ -1027,71 +1043,61 @@ export class SessionManager {
 	}
 
 	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
-		this.sessionFile = resolvePath(sessionFile);
-		if (existsSync(this.sessionFile)) {
-			const entries = preloadedFileEntries ?? loadEntriesFromFile(this.sessionFile);
-
-			// If file was empty, initialize it with a valid session header. If it was
-			// non-empty but did not parse as a pi session, fail without modifying it.
-			if (entries.length === 0) {
-				const explicitPath = this.sessionFile;
-				if (statSync(explicitPath).size > 0) {
-					throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
-				}
-				this.newSession();
-				this.sessionFile = explicitPath;
-				this._rewriteFile();
-				this.flushed = true;
-				return;
-			}
-
-			this._loadEntries(entries);
-			this.flushed = true;
-		} else {
-			const explicitPath = this.sessionFile;
+		const explicitPath = resolvePath(sessionFile);
+		if (!existsSync(explicitPath)) {
 			this.newSession();
-			this.sessionFile = explicitPath; // preserve explicit path from --session flag
+			this.sessionFile = explicitPath;
+			return;
 		}
+
+		let entries = preloadedFileEntries ?? loadEntriesFromFile(explicitPath);
+		if (entries.length === 0) {
+			if (statSync(explicitPath).size > 0) {
+				throw new Error(`Session file is not a valid ${APP_NAME} session: ${explicitPath}`);
+			}
+			entries = [this._createHeader()];
+			this._rewriteFile(entries, explicitPath);
+		}
+		this._loadEntries(entries, undefined, explicitPath);
+		this.sessionFile = explicitPath;
+		this.flushed = true;
 	}
 
-	newSession(options?: NewSessionOptions): string | undefined {
+	private _createHeader(options?: NewSessionOptions): SessionHeader {
 		if (options?.id !== undefined) {
 			assertValidSessionId(options.id);
 		}
-		this.sessionId = options?.id ?? createSessionId();
-		const timestamp = new Date().toISOString();
-		const header: SessionHeader = {
+		return {
 			type: "session",
 			version: CURRENT_SESSION_VERSION,
-			id: this.sessionId,
-			timestamp,
+			id: options?.id ?? createSessionId(),
+			timestamp: new Date().toISOString(),
 			cwd: this.cwd,
 			parentSession: options?.parentSession,
 		};
+	}
+
+	newSession(options?: NewSessionOptions): string | undefined {
+		const header = this._createHeader(options);
+		this.sessionId = header.id;
 		this.fileEntries = [header];
-		this.byId.clear();
-		this.labelsById.clear();
-		this.labelTimestampsById.clear();
-		this.leafId = null;
+		this._clearIndex();
 		this.flushed = false;
 
 		if (this.persist) {
-			const fileTimestamp = timestamp.replace(/[:.]/g, "-");
+			const fileTimestamp = header.timestamp.replace(/[:.]/g, "-");
 			this.sessionFile = join(this.getSessionDir(), `${fileTimestamp}_${this.sessionId}.jsonl`);
 		}
 		return this.sessionFile;
 	}
 
-	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions): void {
+	private _loadEntries(entries: FileEntry[], options?: NewSessionOptions, sourceFile = this.sessionFile): void {
 		const header = entries.find((e) => e.type === "session") as SessionHeader | undefined;
 
 		if (header) {
+			if (migrateToCurrentVersion(entries)) this._rewriteFile(entries, sourceFile);
 			this.fileEntries = entries;
 			this.sessionId = header.id;
-
-			if (migrateToCurrentVersion(this.fileEntries)) {
-				this._rewriteFile();
-			}
 		} else {
 			this.newSession(options);
 			this.fileEntries = this.fileEntries.concat(entries);
@@ -1100,15 +1106,43 @@ export class SessionManager {
 		this._buildIndex();
 	}
 
-	private _buildIndex(): void {
+	private _clearRelations(): void {
+		this.childrenByParent.clear();
+		this.rootEntryIds.length = 0;
+		this.toolResultsByCallId.clear();
+	}
+
+	private _clearIndex(): void {
+		this.historyGeneration++;
 		this.byId.clear();
+		this._clearRelations();
 		this.labelsById.clear();
 		this.labelTimestampsById.clear();
 		this.leafId = null;
+	}
+
+	private _indexRelations(entry: SessionEntry): void {
+		if (entry.parentId === null) this.rootEntryIds.push(entry.id);
+		else addIndexId(this.childrenByParent, entry.parentId, entry.id);
+		const callId = resultCallId(entry);
+		if (callId !== undefined && typeof entry.id === "string" && entry.id.length > 0) {
+			addIndexId(this.toolResultsByCallId, callId, entry.id);
+		}
+	}
+
+	private _indexEntry(entry: SessionEntry): void {
+		this.byId.set(entry.id, entry);
+		this._indexRelations(entry);
+		this.leafId = entry.id;
+	}
+
+	private _buildIndex(): void {
+		this._clearIndex();
+		let entryCount = 0;
 		for (const entry of this.fileEntries) {
 			if (entry.type === "session") continue;
-			this.byId.set(entry.id, entry);
-			this.leafId = entry.id;
+			this._indexEntry(entry);
+			entryCount++;
 			if (entry.type === "label") {
 				if (entry.label) {
 					this.labelsById.set(entry.targetId, entry.label);
@@ -1119,13 +1153,18 @@ export class SessionManager {
 				}
 			}
 		}
+		// Imported duplicate IDs retain their first position in byId, but their last value wins.
+		if (this.byId.size !== entryCount) {
+			this._clearRelations();
+			for (const entry of this.byId.values()) this._indexRelations(entry);
+		}
 	}
 
-	private _rewriteFile(): void {
-		if (!this.persist || !this.sessionFile) return;
-		const fd = openSync(this.sessionFile, "w");
+	private _rewriteFile(entries: FileEntry[], sessionFile: string | undefined): void {
+		if (!this.persist || !sessionFile) return;
+		const fd = openSync(sessionFile, "w");
 		try {
-			for (const entry of this.fileEntries) {
+			for (const entry of entries) {
 				writeFileSync(fd, `${JSON.stringify(entry)}\n`);
 			}
 		} finally {
@@ -1163,10 +1202,8 @@ export class SessionManager {
 	 * closing pi without chatting leaves no file behind. Starting at the user message (not the
 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
 	 */
-	private _hasConversation(): boolean {
-		return this.fileEntries.some(
-			(e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"),
-		);
+	private _hasConversation(entries = this.fileEntries): boolean {
+		return entries.some((e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"));
 	}
 
 	_persist(entry: SessionEntry): void {
@@ -1189,20 +1226,17 @@ export class SessionManager {
 	}
 
 	private _appendEntry(entry: SessionEntry): void {
-		const previousLeafId = this.leafId;
+		// The first flush needs the pending entry in fileEntries. Publish lookup changes only on success.
 		this.fileEntries.push(entry);
-		this.byId.set(entry.id, entry);
-		this.leafId = entry.id;
 		try {
 			this._persist(entry);
 		} catch (error) {
-			// Keep memory in line with the file: an entry that was not written must not become the
-			// parent of later entries, or the file would hold entries pointing to a missing parent.
 			this.fileEntries.pop();
-			this.byId.delete(entry.id);
-			this.leafId = previousLeafId;
+			this.historyGeneration++;
 			throw error;
 		}
+		if (this.byId.has(entry.id)) this._buildIndex();
+		else this._indexEntry(entry);
 	}
 
 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
@@ -1427,13 +1461,17 @@ export class SessionManager {
 	 * Get all direct children of an entry.
 	 */
 	getChildren(parentId: string): SessionEntry[] {
-		const children: SessionEntry[] = [];
-		for (const entry of this.byId.values()) {
-			if (entry.parentId === parentId) {
-				children.push(entry);
-			}
-		}
-		return children;
+		const ids = parentId === null ? this.rootEntryIds : this.childrenByParent.get(parentId);
+		return ids?.map((id) => this.byId.get(id)!) ?? [];
+	}
+
+	/**
+	 * Whole-session candidates in byId order. Includes inactive branches and compacted history.
+	 * Callers must establish branch, projection and source access before reading a candidate.
+	 */
+	getToolResultEntryIds(toolCallId: string): string[] {
+		const ids = this.toolResultsByCallId.get(toolCallId);
+		return ids?.filter((id) => resultCallId(this.byId.get(id)) === toolCallId) ?? [];
 	}
 
 	/**
@@ -1520,6 +1558,17 @@ export class SessionManager {
 	/** Number of session entries (excludes header), without copying them like `getEntries()`. */
 	getEntryCount(): number {
 		return this.byId.size;
+	}
+
+	/** Physical append cursor. Replacement, reindexing and failed persistence invalidate older cursors. */
+	getHistoryState(): { generation: number; length: number } {
+		return { generation: this.historyGeneration, length: this.fileEntries.length };
+	}
+
+	/** Header positions and out-of-range offsets have no SessionEntry. */
+	getEntryAt(position: number): SessionEntry | undefined {
+		const entry = this.fileEntries[position];
+		return entry?.type === "session" ? undefined : entry;
 	}
 
 	/**
@@ -1618,7 +1667,6 @@ export class SessionManager {
 			throw new Error(`Entry ${branchFromId} not found`);
 		}
 		const fromId = this.leafId ?? "root";
-		this.leafId = branchFromId;
 		const entry: BranchSummaryEntry = {
 			type: "branch_summary",
 			id: generateId(this.byId),
@@ -1719,19 +1767,15 @@ export class SessionManager {
 				parentId = labelEntry.id;
 			}
 
-			this.fileEntries = [header, ...pathWithoutLabels, ...labelEntries];
+			const entries = [header, ...pathWithoutLabels, ...labelEntries];
+			// Setup-only branches stay in memory until the first conversation message.
+			const flushed = this._hasConversation(entries);
+			if (flushed) this._rewriteFile(entries, newSessionFile);
+			this.fileEntries = entries;
 			this.sessionId = newSessionId;
 			this.sessionFile = newSessionFile;
+			this.flushed = flushed;
 			this._buildIndex();
-
-			// Use the same rule as _persist(): write now if the branched path already
-			// has a conversation, otherwise let _persist() create the file later.
-			if (this._hasConversation()) {
-				this._rewriteFile();
-				this.flushed = true;
-			} else {
-				this.flushed = false;
-			}
 
 			return newSessionFile;
 		}

@@ -1,7 +1,16 @@
+import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { TASK_TOKEN_TIERS, type TaskBudgetTier } from "../../src/shared/task-budget.ts";
+import { LEGACY_TASK_TOKEN_TIERS, multiAgentTokenLimit, TASK_TOKEN_TIERS, type TaskBudgetTier } from "../../src/shared/task-budget.ts";
 import { DurableBudget, type DurableBudgetOptions, type PendingBudgetRequest } from "./budget-persistence.ts";
 import type { EvaluationTelemetry, ReservationDiagnostics, ReservationSettlement } from "./evaluation-telemetry.ts";
+
+export type GatewayDispatchIdentity = Readonly<{ requestSequence: number; payloadSha256: string }>;
+
+export type GatewayDispatchCheck = (
+	modelId: string,
+	serializedBody: string,
+	identity: GatewayDispatchIdentity,
+) => void;
 
 export interface BudgetGatewayLimits {
 	tier?: TaskBudgetTier;
@@ -54,7 +63,25 @@ export function isBudgetGatewayUpstreamAllowed(url: string): boolean {
 		url === "https://api.deepseek.com";
 }
 
+export interface GatewayRequestBudgetPolicy {
+	stage?: "generation" | "revision" | "edit" | "diagnosis" | "final";
+	maxOutputTokens: number;
+	minOutputTokens: number;
+	future: readonly { modelId: string; inputTokens: number; outputTokens: number }[];
+}
+
+interface RequestAllowance {
+	minimum: number;
+	ceiling: number;
+	futureRequests: number;
+	futureTokens: number;
+	futureCost: number;
+	stage?: GatewayRequestBudgetPolicy["stage"];
+}
+
 export interface BudgetGatewayOptions {
+	requestBudgetPolicy?: (permit: string | undefined, modelId: string) => GatewayRequestBudgetPolicy | undefined;
+	multiAgentTokenBudget?: boolean | "legacy";
 	runId: string;
 	upstreamBaseUrl: string;
 	upstreamApiKey: string;
@@ -65,7 +92,7 @@ export interface BudgetGatewayOptions {
 	pricing: BudgetGatewayPricing;
 	models?: readonly BudgetGatewayModel[];
 	fetch?: typeof globalThis.fetch;
-	dispatchCheck?: (permit: string | undefined) => ((modelId: string) => void) | undefined;
+	dispatchCheck?: (permit: string | undefined) => GatewayDispatchCheck | undefined;
 	/** A local dispatch permit may retry only after the original reservation is durably settled as undelivered. */
 	onRetryableUndelivered?: (permit: string) => void;
 	runDeadlineAt?: number;
@@ -91,6 +118,7 @@ export interface GatewayDenialRecord {
 }
 
 interface ProviderUsage {
+	reasoningTokens?: number;
 	promptTokens: number;
 	completionTokens: number;
 	totalTokens: number;
@@ -132,6 +160,12 @@ export interface BudgetGatewayStatus {
 		httpStatus?: number;
 		modelStopReason?: string;
 		modelRequestedTools?: boolean;
+		actualMaxTokens?: number;
+		reasoningTokens?: number;
+		nonReasoningCompletionTokens?: number;
+		sawReasoning?: boolean;
+		sawVisibleText?: boolean;
+		visibleTextTokens?: number;
 		transportStage?: "pre-connect" | "awaiting-headers" | "response-headers" | "partial-stream";
 		retryOffered?: boolean;
 		receivedBytes: number;
@@ -156,6 +190,7 @@ class BudgetLedger {
 	private readonly telemetry?: EvaluationTelemetry;
 	private readonly durable?: DurableBudget;
 	private readonly settlements = new WeakMap<Reservation, ReservationSettlement>();
+	private dispatching?: { permit: string; modelId: string; body: string; identity: GatewayDispatchIdentity };
 	private readonly monotonicDeadline?: number;
 	private readonly runDeadlineAt?: number;
 
@@ -218,6 +253,34 @@ class BudgetLedger {
 		this.persistReservation(reservation, "dispatched");
 	}
 
+	authorizeDispatch(
+		reservation: Reservation, permit: string, modelId: string, body: string, check: GatewayDispatchCheck,
+	): void {
+		const identity = Object.freeze({
+			requestSequence: reservation.requestSequence,
+			payloadSha256: createHash("sha256").update(body).digest("hex"),
+		});
+		this.dispatching = { permit, modelId, body, identity };
+		try {
+			const result: unknown = check(modelId, body, identity);
+			if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+				void Promise.resolve(result).catch(() => {});
+				throw new Error("GATEWAY_DISPATCH_CHECK_MUST_BE_SYNCHRONOUS");
+			}
+		} finally {
+			this.dispatching = undefined;
+		}
+	}
+
+	assertDispatch(permit: string, modelId: string, body: string, identity: GatewayDispatchIdentity): void {
+		const active = this.dispatching;
+		// The identity object is minted from the dispatched reservation and is valid only during its synchronous check.
+		if (!active || active.identity !== identity || active.permit !== permit ||
+			active.modelId !== modelId || active.body !== body) {
+			throw new Error("GATEWAY_DISPATCH_RESERVATION_MISMATCH");
+		}
+	}
+
 	private persistReservation(reservation: Reservation, phase: PendingBudgetRequest["phase"]): void {
 		this.durable?.save(this.state, {
 			requestSequence: reservation.requestSequence,
@@ -237,9 +300,9 @@ class BudgetLedger {
 		return this.state.requestAttempts;
 	}
 
-	changeTier(tier: TaskBudgetTier, policy: (limits: BudgetGatewayLimits) => string): void {
+	changeTier(tier: TaskBudgetTier, multiAgent: boolean | "legacy", policy: (limits: BudgetGatewayLimits) => string): void {
 		if (!Object.hasOwn(TASK_TOKEN_TIERS, tier)) throw new Error("GATEWAY_BUDGET_TIER_INVALID");
-		const maxTotalTokens = TASK_TOKEN_TIERS[tier];
+		const maxTotalTokens = multiAgent ? multiAgentTokenLimit(tier, multiAgent === "legacy") : TASK_TOKEN_TIERS[tier];
 		if (!this.durable || !this.limits.tier || !maxTotalTokens || !this.accepting ||
 			this.state.state !== "ready" || this.state.activeRequests || this.remainingTime() <= 0 ||
 			maxTotalTokens < this.state.committedTokenUpperBound)
@@ -290,8 +353,12 @@ class BudgetLedger {
 		requestedOutputTokens: number,
 		defaultOutputTokenLimit: number,
 		model?: BudgetGatewayModel,
+		allowance?: RequestAllowance,
 	): GatewayBudgetPreview {
-		const minimumOutputTokens = this.limits.minOutputTokensPerRequest ?? defaultOutputTokenLimit;
+		const minimumOutputTokens = allowance
+			? Math.max(this.limits.minOutputTokensPerRequest ?? 0, allowance.minimum)
+			: this.limits.minOutputTokensPerRequest ?? defaultOutputTokenLimit;
+		defaultOutputTokenLimit = Math.min(defaultOutputTokenLimit, allowance?.ceiling ?? Infinity);
 		const inputEstimateBytes = Math.max(bodyBytes, outboundBytes);
 		// At least one byte per token, plus a fixed allowance for provider-side framing.
 		const inputSafetyMarginTokens = 4096;
@@ -300,13 +367,15 @@ class BudgetLedger {
 			this.limits.maxTotalTokens - this.state.committedTokenUpperBound - this.state.reservedTokens;
 		const remainingCostHeadroomUsd =
 			this.limits.maxTotalCostUsd - this.state.committedCostUpperBoundUsd - this.state.reservedCostUsd;
-		const outputRoomByTokens = Math.floor(remainingTokenHeadroom - inputTokenUpperBound);
+		const availableTokens = remainingTokenHeadroom - (allowance?.futureTokens ?? 0);
+		const availableCost = remainingCostHeadroomUsd - (allowance?.futureCost ?? 0);
+		const outputRoomByTokens = Math.floor(availableTokens - inputTokenUpperBound);
 		const pricing = model?.pricing ?? this.pricing;
 		const inputCostUsd = cost(pricing, inputTokenUpperBound, 0);
 		const outputRoomByCost =
 			pricing.outputUsdPerMillion === 0
 				? Infinity
-				: Math.floor(((remainingCostHeadroomUsd - inputCostUsd) * 1_000_000) / pricing.outputUsdPerMillion);
+				: Math.floor(((availableCost - inputCostUsd) * 1_000_000) / pricing.outputUsdPerMillion);
 		const outputRoomByModel = (model?.contextWindow ?? Infinity) - inputTokenUpperBound;
 		const affordableOutputTokens = Math.min(defaultOutputTokenLimit, outputRoomByTokens, outputRoomByCost, outputRoomByModel);
 		const outputTokenLimit = Math.min(defaultOutputTokenLimit, Math.max(minimumOutputTokens, affordableOutputTokens));
@@ -329,6 +398,8 @@ class BudgetLedger {
 			remainingTokenHeadroom,
 			maxTotalCostUsd: this.limits.maxTotalCostUsd,
 			remainingCostHeadroomUsd,
+			...(allowance && { stage: allowance.stage, futureReservedRequests: allowance.futureRequests,
+				futureReservedTokens: allowance.futureTokens, futureReservedCostUsd: allowance.futureCost }),
 		};
 		const denial =
 			defaultOutputTokenLimit < minimumOutputTokens
@@ -340,6 +411,11 @@ class BudgetLedger {
 						: reservedCostUsd > remainingCostHeadroomUsd
 							? "GATEWAY_COST_BUDGET"
 							: null;
+		if (denial || !allowance) return { diagnostics, denial };
+		if (this.state.requestsStarted + 1 + allowance.futureRequests > this.limits.maxRequests)
+			return { diagnostics, denial: "GATEWAY_FUTURE_REQUEST_BUDGET" };
+		if (reservedTokens > availableTokens) return { diagnostics, denial: "GATEWAY_FUTURE_TOKEN_BUDGET" };
+		if (reservedCostUsd > availableCost) return { diagnostics, denial: "GATEWAY_FUTURE_COST_BUDGET" };
 		return { diagnostics, denial };
 	}
 
@@ -350,6 +426,7 @@ class BudgetLedger {
 		defaultOutputTokenLimit: number,
 		requestSequence: number,
 		model?: BudgetGatewayModel,
+		allowance?: RequestAllowance,
 	): Reservation {
 		if (!this.accepting) return this.reject("GATEWAY_CLOSING", requestSequence);
 		if (this.remainingTime() <= 0) {
@@ -368,6 +445,7 @@ class BudgetLedger {
 			requestedOutputTokens,
 			defaultOutputTokenLimit,
 			model,
+			allowance,
 		);
 		if (denial) return this.reject(denial, requestSequence, diagnostics, model?.pricing);
 		const {
@@ -566,7 +644,9 @@ export interface GatewayBudgetPreview {
 }
 
 export interface RunningBudgetGateway {
+	readonly runId: string;
 	url: string;
+	assertDispatch(permit: string, modelId: string, body: string, identity: GatewayDispatchIdentity): void;
 	deadlineAt?: number;
 	status(): BudgetGatewayStatus;
 	preview?(body: Record<string, unknown>): GatewayBudgetPreview;
@@ -596,6 +676,7 @@ export async function startBudgetGateway(configuration: BudgetGatewayOptions): P
 		Object.entries(limits).sort(),
 		Object.entries(options.pricing).sort(),
 		...(options.guardedClientRetry ? ["guarded-client-retry-v1"] : []),
+		...(options.requestBudgetPolicy ? ["request-budget-policy-v1"] : []),
 		...(options.models ? ["model-pricing-v1", [...options.models].sort((a, b) => a.modelId.localeCompare(b.modelId))
 			.map((model) => [model.modelId, model.contextWindow, model.maxOutputTokens, model.supportsTools,
 				model.pricing.inputUsdPerMillion, model.pricing.outputUsdPerMillion,
@@ -640,7 +721,9 @@ export async function startBudgetGateway(configuration: BudgetGatewayOptions): P
 	const address = server.address();
 	if (!address || typeof address === "string") throw new Error("GATEWAY_LISTEN_FAILED");
 	return {
+		runId: options.runId,
 		url: `http://127.0.0.1:${address.port}`,
+		assertDispatch: (permit, modelId, body, identity) => ledger.assertDispatch(permit, modelId, body, identity),
 		deadlineAt: ledger.deadlineAt,
 		status: () => ledger.snapshot(),
 		preview: (body) => {
@@ -648,7 +731,7 @@ export async function startBudgetGateway(configuration: BudgetGatewayOptions): P
 			const result = ledger.preview(body, model);
 			return options.models && !model ? { ...result, denial: "GATEWAY_MODEL_DENIED" } : result;
 		},
-		changeTier: (tier) => ledger.changeTier(tier, policy),
+		changeTier: (tier) => ledger.changeTier(tier, options.multiAgentTokenBudget ?? false, policy),
 		finalStatus: () => finalStatus && structuredClone(finalStatus),
 		stop: (reason) => {
 			ledger.stop(reason);
@@ -670,6 +753,31 @@ export async function startBudgetGateway(configuration: BudgetGatewayOptions): P
 			return closing;
 		},
 	};
+}
+
+function requestAllowance(policy: GatewayRequestBudgetPolicy, options: BudgetGatewayOptions): RequestAllowance {
+	const invalid = () => new Error("GATEWAY_REQUEST_BUDGET_POLICY_INVALID");
+	if (!Number.isSafeInteger(policy.minOutputTokens) || policy.minOutputTokens < 1 ||
+		!Number.isSafeInteger(policy.maxOutputTokens) || policy.maxOutputTokens < policy.minOutputTokens ||
+		!Array.isArray(policy.future) || (policy.stage !== undefined &&
+			!["generation", "revision", "edit", "diagnosis", "final"].includes(policy.stage))) throw invalid();
+	let futureTokens = 0;
+	let futureCost = 0;
+	for (const entry of policy.future) {
+		const model = options.models?.find((item) => item.modelId === entry.modelId);
+		const pricing = model?.pricing ?? (!options.models && entry.modelId === options.allowedModel ? options.pricing : undefined);
+		if (!pricing || !Number.isSafeInteger(entry.inputTokens) || entry.inputTokens < 1 ||
+			!Number.isSafeInteger(entry.outputTokens) || entry.outputTokens < 1) throw invalid();
+		if (entry.outputTokens > Math.min(options.limits.maxOutputTokensPerRequest, model?.maxOutputTokens ?? Infinity))
+			throw new GatewayRejection("GATEWAY_FUTURE_OUTPUT_LIMIT");
+		if (entry.inputTokens + entry.outputTokens > (model?.contextWindow ?? Infinity))
+			throw new GatewayRejection("GATEWAY_FUTURE_MODEL_CONTEXT_LIMIT");
+		futureTokens += entry.inputTokens + entry.outputTokens;
+		futureCost += cost(pricing, entry.inputTokens, entry.outputTokens);
+	}
+	if (!Number.isSafeInteger(futureTokens) || !Number.isFinite(futureCost)) throw invalid();
+	return { minimum: policy.minOutputTokens, ceiling: policy.maxOutputTokens, stage: policy.stage,
+		futureRequests: policy.future.length, futureTokens, futureCost };
 }
 
 function normalizeBudgetPayload(body: Record<string, unknown>, limits: BudgetGatewayLimits, model?: BudgetGatewayModel) {
@@ -764,6 +872,13 @@ async function handleRequest(
 	if (options.guardedClientRetry) response.setHeader("x-should-retry", "false");
 	let reservation: Reservation;
 	try {
+		let allowance: RequestAllowance | undefined;
+		try {
+			const policy = options.requestBudgetPolicy?.(typeof permit === "string" ? permit : undefined, String(body.model));
+			if (policy !== undefined) allowance = requestAllowance(policy, options);
+		} catch (error) {
+			ledger.reject(error instanceof GatewayRejection ? error.code : "GATEWAY_REQUEST_BUDGET_POLICY_INVALID", requestSequence);
+		}
 		reservation = ledger.reserve(
 			bodyBytes.byteLength,
 			Buffer.byteLength(JSON.stringify(body)),
@@ -771,6 +886,7 @@ async function handleRequest(
 			requestedOutput,
 			requestSequence,
 			model,
+			allowance,
 		);
 	} catch (error) {
 		if (!(error instanceof GatewayRejection)) throw error;
@@ -779,7 +895,7 @@ async function handleRequest(
 	body.max_tokens = reservation.outputTokenLimit;
 	const notifyUndelivered = options.onRetryableUndelivered;
 	await dispatchRequest(
-		response, options, ledger, active, body, reservation, check,
+		response, options, ledger, active, body, reservation, typeof permit === "string" ? permit : undefined, check,
 		check && typeof permit === "string" && notifyUndelivered ? () => notifyUndelivered(permit) : undefined,
 	);
 }
@@ -791,7 +907,8 @@ async function dispatchRequest(
 	active: Set<AbortController>,
 	body: Record<string, unknown>,
 	reservation: Reservation,
-	check?: (modelId: string) => void,
+	permit?: string,
+	check?: GatewayDispatchCheck,
 	onRetryableUndelivered?: () => void,
 ): Promise<void> {
 	const { requestSequence } = reservation;
@@ -809,6 +926,8 @@ async function dispatchRequest(
 	let httpStatus: number | undefined;
 	let modelStopReason: string | undefined;
 	let modelRequestedTools = false;
+	let sawReasoning = false;
+	let sawVisibleText = false;
 	let transportStage: BudgetGatewayStatus["requestOutcomes"][number]["transportStage"];
 	let retryOffered = false;
 	let settlement: ReservationSettlement | undefined;
@@ -822,6 +941,18 @@ async function dispatchRequest(
 			inputTokens !== null && outputTokens !== null
 				? cost(pricing, inputTokens, outputTokens)
 				: null;
+		const completionMetadata = {
+			...(upstreamForwarded && { actualMaxTokens: reservation.outputTokenLimit, modelRequestedTools,
+				sawReasoning, sawVisibleText }),
+			...(usageAccounted && !sawVisibleText && { visibleTextTokens: 0 }),
+			...(modelStopReason && { modelStopReason }),
+			...(usageAccounted && usage?.reasoningTokens !== undefined && {
+				reasoningTokens: usage.reasoningTokens,
+				nonReasoningCompletionTokens: usage.completionTokens - usage.reasoningTokens,
+				...(sawVisibleText && !modelRequestedTools &&
+					{ visibleTextTokens: usage.completionTokens - usage.reasoningTokens }),
+			}),
+		};
 		ledger.recordOutcome({
 			requestSequence,
 			...(reservation.model ? { modelId: reservation.model.modelId, pricing: { ...pricing } } : {}),
@@ -830,7 +961,7 @@ async function dispatchRequest(
 			...(transportStage ? { transportStage } : {}),
 			...(retryOffered ? { retryOffered } : {}),
 			...(httpStatus ? { httpStatus } : {}),
-			...(modelStopReason ? { modelStopReason, modelRequestedTools } : {}),
+			...completionMetadata,
 			receivedBytes,
 			usageSeen: usage !== null,
 			doneSeen,
@@ -842,6 +973,7 @@ async function dispatchRequest(
 			actualCostUsd,
 		});
 		options.telemetry?.provider({
+			...completionMetadata,
 			runId: options.runId,
 			requestSequence,
 			startedAt,
@@ -872,9 +1004,11 @@ async function dispatchRequest(
 	response.on("close", onClose);
 	try {
 		ledger.dispatch(reservation);
+		const serializedBody = JSON.stringify(body);
 		if (check) {
 			try {
-				check(reservation.model?.modelId ?? options.allowedModel);
+				if (!permit) throw new Error("GATEWAY_DISPATCH_PERMIT_REQUIRED");
+				ledger.authorizeDispatch(reservation, permit, reservation.model?.modelId ?? options.allowedModel, serializedBody, check);
 			} catch {
 				settled = true;
 				settlement = ledger.undelivered(reservation);
@@ -891,7 +1025,7 @@ async function dispatchRequest(
 					"Content-Type": "application/json",
 					Accept: "text/event-stream",
 				},
-				body: JSON.stringify(body),
+				body: serializedBody,
 				signal: controller.signal,
 				redirect: "error",
 			},
@@ -925,6 +1059,8 @@ async function dispatchRequest(
 			pending = parsed.remainder;
 			modelStopReason = parsed.stopReason ?? modelStopReason;
 			modelRequestedTools ||= parsed.hasToolCalls;
+			sawReasoning ||= parsed.sawReasoning;
+			sawVisibleText ||= parsed.sawVisibleText;
 			if (parsed.hasUsage) usage = parsed.usage;
 			invalidUsage ||= parsed.invalidUsage;
 			doneSeen ||= parsed.done;
@@ -944,6 +1080,8 @@ async function dispatchRequest(
 		verifyModel(final, true);
 		modelStopReason = final.stopReason ?? modelStopReason;
 		modelRequestedTools ||= final.hasToolCalls;
+		sawReasoning ||= final.sawReasoning;
+		sawVisibleText ||= final.sawVisibleText;
 		if (final.hasUsage) usage = final.usage;
 		invalidUsage ||= final.invalidUsage;
 		if (!settled) {
@@ -1042,6 +1180,8 @@ function consumeSseLines(
 	invalidUsage: boolean;
 	stopReason?: string;
 	hasToolCalls: boolean;
+	sawReasoning: boolean;
+	sawVisibleText: boolean;
 	modelConfirmed: boolean;
 	modelMismatch: boolean;
 } {
@@ -1053,6 +1193,8 @@ function consumeSseLines(
 	let invalidUsage = false;
 	let stopReason: string | undefined;
 	let hasToolCalls = false;
+	let sawReasoning = false;
+	let sawVisibleText = false;
 	let modelConfirmed = false;
 	let modelMismatch = false;
 	for (const line of lines) {
@@ -1068,7 +1210,8 @@ function consumeSseLines(
 				id?: unknown;
 				model?: unknown;
 				usage?: Record<string, unknown>;
-				choices?: { finish_reason?: string; delta?: { tool_calls?: unknown[]; function_call?: unknown } }[];
+				choices?: { finish_reason?: string; delta?: { tool_calls?: unknown[]; function_call?: unknown;
+					content?: unknown; reasoning?: unknown; reasoning_content?: unknown } }[];
 			};
 			if (expectedModel && parsed.model !== undefined) {
 				const matches = parsed.model === expectedModel.modelId || parsed.model === expectedModel.responseModelId;
@@ -1076,6 +1219,10 @@ function consumeSseLines(
 				modelMismatch ||= !matches;
 			}
 			const choice = parsed.choices?.[0];
+			const delta = choice?.delta;
+			sawReasoning ||= (typeof delta?.reasoning_content === "string" && delta.reasoning_content.length > 0) ||
+				(typeof delta?.reasoning === "string" && delta.reasoning.length > 0);
+			sawVisibleText ||= typeof delta?.content === "string" && delta.content.length > 0;
 			const finish = choice?.finish_reason;
 			hasToolCalls ||= Boolean(
 				choice?.delta?.tool_calls?.length ||
@@ -1100,7 +1247,8 @@ function consumeSseLines(
 			}
 		} catch {}
 	}
-	return { remainder, usage, done, hasUsage, invalidUsage, stopReason, hasToolCalls, modelConfirmed, modelMismatch };
+	return { remainder, usage, done, hasUsage, invalidUsage, stopReason, hasToolCalls, sawReasoning, sawVisibleText,
+		modelConfirmed, modelMismatch };
 }
 
 function parseUsage(value: Record<string, unknown>): ProviderUsage | null {
@@ -1111,7 +1259,11 @@ function parseUsage(value: Record<string, unknown>): ProviderUsage | null {
 		value.total_tokens === undefined ? promptTokens + completionTokens : nonnegativeInteger(value.total_tokens);
 	if (totalTokens === undefined || !Number.isSafeInteger(totalTokens)) return null;
 	if (totalTokens !== promptTokens + completionTokens) return null;
+	const details = value.completion_tokens_details;
+	const reasoning = details && typeof details === "object" && "reasoning_tokens" in details
+		? nonnegativeInteger(details.reasoning_tokens) : undefined;
 	return {
+		...(reasoning !== undefined && reasoning <= completionTokens && { reasoningTokens: reasoning }),
 		promptTokens,
 		completionTokens,
 		totalTokens,
@@ -1162,7 +1314,9 @@ function validateOptions(options: BudgetGatewayOptions): void {
 	if (!options.upstreamApiKey || !options.clientToken || !options.adminToken)
 		throw new Error("GATEWAY_SECRET_MISSING");
 	const { tier, ...numericLimits } = options.limits;
-	if (tier !== undefined && TASK_TOKEN_TIERS[tier] !== numericLimits.maxTotalTokens)
+	if (tier !== undefined && (!Object.hasOwn(TASK_TOKEN_TIERS, tier) ||
+		(options.multiAgentTokenBudget ? multiAgentTokenLimit(tier, options.multiAgentTokenBudget === "legacy") !== numericLimits.maxTotalTokens :
+			TASK_TOKEN_TIERS[tier] !== numericLimits.maxTotalTokens && LEGACY_TASK_TOKEN_TIERS[tier] !== numericLimits.maxTotalTokens)))
 		throw new Error("GATEWAY_BUDGET_TIER_INVALID");
 	if (options.runDeadlineAt !== undefined && !Number.isSafeInteger(options.runDeadlineAt))
 		throw new Error("GATEWAY_DEADLINE_INVALID");

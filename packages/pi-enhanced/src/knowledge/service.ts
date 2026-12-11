@@ -294,6 +294,12 @@ export class KnowledgeService {
 		return this.read(chunkId, { audience: "agent", documentId }).match;
 	}
 
+	overviewChunks(documentId: string, corpusId: string) {
+		this.assertOpen();
+		this.validateScope({ audience: "agent", documentId, corpusId });
+		return this.store.overviewChunks(documentId, corpusId);
+	}
+
 	admitDisclosure(documentIds: readonly string[], check: () => boolean): boolean {
 		this.assertOpen();
 		// Serialize this decision with policy writes across processes. No network or await holds this lock.

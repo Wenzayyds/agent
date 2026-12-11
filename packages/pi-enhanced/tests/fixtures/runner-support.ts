@@ -9,14 +9,15 @@ import type { SandboxConfig } from "../../src/sandbox/config.ts";
 export function dockerImageAvailable(image = CONTROLLED_IMAGE): boolean {
 	return spawnSync("docker", ["image", "inspect", image], { stdio: "ignore", timeout: 10000 }).status === 0;
 }
-export type StubHandler = (body: Record<string, unknown>, response: ServerResponse) => void | Promise<void>;
+export type StubHandler = (body: Record<string, unknown>, response: ServerResponse, raw: Buffer) => void | Promise<void>;
 export async function startStubProvider(handler: StubHandler, registry?: Server[]) {
 	const server = createServer((request, response) => {
 		void (async () => {
 			const chunks: Buffer[] = [];
 			for await (const chunk of request) chunks.push(Buffer.from(chunk));
 			assert.equal(request.headers.authorization, "Bearer mock-upstream-key");
-			await handler(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>, response);
+			const raw = Buffer.concat(chunks);
+			await handler(JSON.parse(raw.toString("utf8")) as Record<string, unknown>, response, raw);
 		})().catch((error: unknown) => {
 			response.destroy(new Error("Stub provider handler failed"));
 			// Preserve the original fixtures' assertion failures; never turn them into an accepted Stub response.

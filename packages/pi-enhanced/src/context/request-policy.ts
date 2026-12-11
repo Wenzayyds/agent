@@ -1,3 +1,4 @@
+import { currentScopedTaskReader } from "../task-manager/reader.ts";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
 	ExtensionAPI,
@@ -182,6 +183,35 @@ function projectRequest(
 			const references = memoryReferences(message.details);
 			const details = object(message.details);
 			if (message.role === "toolResult" && message.isError) return [hiddenResult(message)];
+			const retrieval = object(details?.retrieval);
+			if (message.role === "custom" && details && Object.hasOwn(details, "periodicTask")) {
+				const bound = object(details.periodicTask);
+				const live = currentScopedTaskReader(pi.events, ctx)?.getActiveNow?.();
+				if (
+					!live ||
+					!bound ||
+					live.sessionId !== ctx.sessionManager.getSessionId() ||
+					(live.status !== "running" && live.status !== "verifying") ||
+					live.taskId !== bound.taskId ||
+					live.revision !== bound.revision ||
+					live.branchLeafId !== bound.branchLeafId ||
+					(live.branchLeafId && !ctx.sessionManager.getBranch().some((e) => e.id === live.branchLeafId))
+				) {
+					withheld.add("memory-result");
+					return [];
+				}
+			}
+			const judgedInjection =
+				message.role === "custom" &&
+				((retrieval && Object.hasOwn(retrieval, "evidenceView")) ||
+					references?.some((ref) => ref.recordRevision !== undefined));
+			if (
+				judgedInjection &&
+				(object(retrieval?.evidenceView)?.status !== "judged" || !pi.getActiveTools().includes(MEMORY_SEARCH_TOOL))
+			) {
+				withheld.add("memory-result");
+				return [];
+			}
 			const visible = references?.filter(approved) ?? [];
 			if (!allowSources || !references || (!visible.length && references.length)) {
 				if (event.phase !== "derived") withheld.add("memory-result");
@@ -190,7 +220,7 @@ function projectRequest(
 			const rows = visible.flatMap((reference) => readableMemory.get(JSON.stringify(reference)) ?? []);
 			const maximum = details?.maximumTextCharacters;
 			const body =
-				message.role === "custom"
+				message.role === "custom" && !judgedInjection
 					? renderMemoryInjection(
 							rows,
 							ctx.cwd,

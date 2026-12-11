@@ -4,13 +4,15 @@ import { once } from "node:events";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { TaskState, type Task } from "@a2a-js/sdk";
 import { ClientFactory, JsonRpcTransportFactory } from "@a2a-js/sdk/client";
 import { describe, expect, it } from "vitest";
 import { storedBudget } from "../../benchmarks/real-agent/budget-persistence.ts";
 import { KnowledgeService } from "../../src/knowledge/service.ts";
-import { KNOWLEDGE_SEARCH } from "../../src/knowledge/tools.ts";
+import { CONTEXT_RESTORE } from "../../src/context/source-history.ts";
+import { KNOWLEDGE_READ, KNOWLEDGE_SEARCH } from "../../src/knowledge/tools.ts";
 import { createProjectScope } from "../../src/memory/project-scope.ts";
 import { type A2AConnection, artifactFromTask, messageFor, type RemoteTestArtifact, testIntent } from "../../src/multi-a2a/contract.ts";
 import { type MultiLocalOptions, type MultiLocalResult, runMultiLocal } from "../../src/multi-local/coordinator.ts";
@@ -41,6 +43,9 @@ const roleModels = {
 		pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } },
 } as const;
 
+// The high-priced offline Code model needs room for future requests.
+const pricedRoleBudget = { maxTotalCostUsd: 0.08 };
+
 async function fixture(forward: (body: Record<string, unknown>) => string | Promise<string>, budget?: object) {
 	const root = mkdtempSync(join(realpathSync.native(tmpdir()), "ma1-"));
 	const workspace = join(root, "w");
@@ -51,8 +56,10 @@ async function fixture(forward: (body: Record<string, unknown>) => string | Prom
 	writeFileSync(join(workspace, target), publicTest);
 	if (budget) writeFileSync(join(agentDir, ENHANCED_CONFIG_FILE), JSON.stringify({ budget }));
 	const wire: Record<string, unknown>[] = [];
-	const stub = await startStubProvider(async (body, response) => {
+	const rawWire: string[] = [];
+	const stub = await startStubProvider(async (body, response, raw) => {
 		wire.push(body);
+		rawWire.push(raw.toString("utf8"));
 		const content = await forward(body);
 		response.writeHead(200, { "Content-Type": "text/event-stream" }).end(content);
 	});
@@ -63,7 +70,7 @@ async function fixture(forward: (body: Record<string, unknown>) => string | Prom
 			pricing: { inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 } },
 	};
 	return {
-		root, workspace, agentDir, options, wire,
+		root, workspace, agentDir, options, wire, rawWire,
 		source: () => readFileSync(join(workspace, filename), "utf8"),
 		store: () => new TaskProvider(createTaskStorageScope(createProjectScope({ cwd: workspace, agentDir }), agentDir)),
 		async dispose() {
@@ -73,9 +80,9 @@ async function fixture(forward: (body: Record<string, unknown>) => string | Prom
 	};
 }
 
-async function separateProcess(options: MultiLocalOptions, request: MultiLocalRequest | { resume: string }, checkpoint?: string) {
+async function separateProcess(options: MultiLocalOptions, request: MultiLocalRequest | { resume: string }, checkpoint?: string, producer?: string) {
 	const child = fork(fileURLToPath(new URL("../fixtures/multi-local-child.ts", import.meta.url)), [
-		JSON.stringify(options), JSON.stringify(request), ...(checkpoint ? [checkpoint] : []),
+		JSON.stringify(options), JSON.stringify(request), ...(checkpoint ? [checkpoint] : []), ...(producer ? [pathToFileURL(producer).href] : []),
 	], { execArgv: ["--experimental-strip-types"], stdio: ["ignore", "ignore", "inherit", "ipc"] });
 	const output = once(child, "message");
 	const finished = once(child, "exit");
@@ -83,10 +90,20 @@ async function separateProcess(options: MultiLocalOptions, request: MultiLocalRe
 		const [body] = await Promise.race([output, finished.then(() => { throw new Error("MA1 child exited without report"); })]);
 		const [exitCode] = await finished;
 		expect(exitCode, JSON.stringify(body)).toBe(checkpoint ? 79 : 0);
-		return body as { pid: number; result?: MultiLocalResult; error?: string; taskId?: string; checkpoint?: string };
+		const report = body as { pid: number; launchId: string; result?: MultiLocalResult; error?: string; taskId?: string; checkpoint?: string };
+		expect(report.pid).toBe(child.pid);
+		expect(report.launchId).toEqual(expect.any(String));
+		expect(report.checkpoint).toBe(checkpoint);
+		return report;
 	} finally {
 		if (child.exitCode === null && child.signalCode === null) child.kill();
 	}
+}
+
+// In a migration run, create the database with the archived producer; every resume uses the installed coordinator.
+async function checkpointProducer(): Promise<typeof runMultiLocal> {
+	const path = process.env.PI_MA1_CHECKPOINT_PRODUCER;
+	return path ? (await import(pathToFileURL(path).href)).runMultiLocal : runMultiLocal;
 }
 
 function sendRecord(name: string, data: unknown) {
@@ -101,8 +118,10 @@ async function testServer(options: MultiLocalOptions, port = 0, auth = testAuth)
 	], { execArgv: ["--experimental-strip-types"], stdio: ["ignore", "ignore", "inherit", "ipc"] });
 	const exited = once(child, "exit");
 	const [message] = await Promise.race([once(child, "message"), exited.then(() => { throw new Error("MA2 server exited"); })]);
-	const { origin, pid } = message as { origin: string; pid: number };
-	return { origin, pid, connection: { origin, ...auth }, async close(force = false) {
+	const { origin, pid, launchId } = message as { origin: string; pid: number; launchId: string };
+	expect(pid).toBe(child.pid);
+	expect(launchId).toEqual(expect.any(String));
+	return { origin, pid, launchId, connection: { origin, ...auth }, async close(force = false) {
 		if (child.exitCode !== null || child.signalCode !== null) return;
 		if (force) child.kill("SIGKILL");
 		else child.send("shutdown");
@@ -198,6 +217,7 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 		const f = await fixture(() => replies.shift() ?? textSse("Unexpected request", 99, 3));
 		let worker = await testServer(f.options);
 		const originalPid = worker.pid;
+		const originalLaunchId = worker.launchId;
 		const wire: unknown[] = [];
 		let dropped = false;
 		try {
@@ -222,6 +242,8 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 			sendRecord("ma2-a2a-closure", { result, wire, card, pid: worker.pid, coordinatorPid: process.pid, model: f.wire });
 			expect(result.state.reason).toBeUndefined();
 			expect(result.task.task.status).toBe("completed");
+			expect(result.budget?.limits).toMatchObject({ maxTotalTokens: 50_000, maxRequests: 24, maxTotalCostUsd: 0.03, maxOutputTokensPerRequest: 8192 });
+			expect(result.state.maxDiagnosisRequests).toBe(9);
 			expect(result.state.requests).toEqual({ code: 4, test: 0 });
 			expect(result.budget?.requestsStarted).toBe(4);
 			expect(f.source()).toContain("return value + 1");
@@ -234,6 +256,7 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 					.map(e => (e.data as DelegationState).report!);
 			} finally { db.close(); }
 			expect(reports.map(r => r.receipt.status)).toEqual(["failed", "passed"]);
+			expect(reports.map(r=>r.failureKind)).toEqual(["assertion","none"]);
 			const firstRemote = await sdk.getTask({ tenant: "", id: reports[0]!.remoteA2ATaskId! });
 			const firstArtifact = artifact(firstRemote)!;
 			const forged = structuredClone(firstRemote);
@@ -255,9 +278,9 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 			const restartedSdk = await officialClient(worker.connection);
 			const restartedTask = await restartedSdk.getTask({ tenant: "", id: firstRemote.id });
 			expect(artifact(restartedTask)).toEqual(firstArtifact);
-			expect(worker.pid).not.toBe(originalPid);
+			expect(worker.launchId).not.toBe(originalLaunchId);
 			for (const report of reports) expect(containers(report.remoteA2ATaskId!)).toBe("");
-			sendRecord("ma2-server-restart", { originalPid, restarted: worker.pid, artifact: firstArtifact, second: reports[1] });
+			sendRecord("ma2-server-restart", { originalPid, restarted: worker.pid, originalLaunchId, restartedLaunchId: worker.launchId, artifact: firstArtifact, second: reports[1] });
 		} finally { await worker.close(); await f.dispose(); }
 	}, 100_000);
 
@@ -267,18 +290,18 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 		const worker = await testServer(f.options);
 		try {
 			const options = { ...f.options, remoteTest: worker.connection };
-			const before = await separateProcess(options, goal, "a2a_task_mapped");
+			const before = await separateProcess({ ...options, frozenTokenBudget: true }, goal, "a2a_task_mapped");
 			const db = f.store();
 			let saved: DelegationState;
 			try { saved = db.delegationEvents(before.taskId!).at(-1)!.data as DelegationState; } finally { db.close(); }
 			const after = await separateProcess(options, { resume: before.taskId! });
 			expect(after.result?.state.reason, after.error).toBeUndefined();
 			expect(after.result?.task.task.status).toBe("completed");
-			expect(after.pid).not.toBe(before.pid);
+			expect(after.launchId).not.toBe(before.launchId);
 			expect(worker.pid).not.toBe(after.pid);
 			expect(after.result?.state.report?.remoteA2ATaskId).toBe(saved.remoteTestTaskId);
 			expect(after.result?.state.deadline).toBe(saved.deadline);
-			expect(after.result?.budget?.limits).toMatchObject({ tier: "premium", maxTotalTokens: 30_000 });
+			expect(after.result?.budget?.limits).toMatchObject({ tier: "premium", maxTotalTokens: 50_000, maxRequests: 8 });
 			expect(after.result?.budget?.actualTotalTokens).toBe(207);
 			expect(pytestAttempts(f, before.taskId!).filter(a => a.toolName === "edit")).toHaveLength(1);
 			expect(f.wire).toHaveLength(2);
@@ -318,6 +341,7 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 			expect(containers(submitted.id)).not.toBe("");
 			let expected: TaskState;
 			const previousPid = worker.pid;
+			const previousLaunchId = worker.launchId;
 			if (scenario === "cancel") {
 				const foreign = await testServer(f.options, 0, { principalId: "other-project-worker", token: "ma2_other_fixture_credential_only_ad12" });
 				try {
@@ -334,7 +358,7 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 				const port = Number(new URL(worker.origin).port);
 				await worker.close(true);
 				worker = await testServer(f.options, port);
-				expect(worker.pid).not.toBe(previousPid);
+				expect(worker.launchId).not.toBe(previousLaunchId);
 				expected = TaskState.TASK_STATE_FAILED;
 			}
 			const finalSdk = await officialClient(worker.connection);
@@ -348,7 +372,7 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 			expect(resumed.state.reason).toBe(scenario === "crash" ? "MA2_REMOTE_EXECUTION_UNCERTAIN" : "MA2_CANCELLED");
 			expect(pytestAttempts(f, first.taskId!).filter(a => a.toolName === "edit")).toHaveLength(1);
 			expect(f.wire).toHaveLength(2);
-			sendRecord(`ma2-${scenario}-isolation`, { beforePid: previousPid, serverPid: worker.pid, submitted, final, resumed,
+			sendRecord(`ma2-${scenario}-isolation`, { beforePid: previousPid, serverPid: worker.pid, previousLaunchId, serverLaunchId: worker.launchId, submitted, final, resumed,
 				ownedContainers: 0 });
 		} finally { await worker.close(); await f.dispose(); }
 	}, 80_000);
@@ -370,7 +394,8 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 				}
 				return fetch(req);
 			};
-			const first = await runMultiLocal({ ...f.options, remoteTest: worker.connection, a2aFetch }, { ...goal, diagnose: true });
+			const produce = await checkpointProducer();
+			const first = await produce({ ...f.options, remoteTest: worker.connection, a2aFetch }, { ...goal, diagnose: true });
 			expect(first.state).toMatchObject({ phase: "paused", resumePhase: "testing", reason: "MA2_TRANSPORT_UNAVAILABLE" });
 			expect(transportAttempts).toEqual(["SendMessage", "SendMessage", "SendMessage"]);
 			const resumed = await separateProcess({ ...f.options, remoteTest: worker.connection }, { resume: first.task.task.taskId });
@@ -386,10 +411,146 @@ describe.skipIf(!dockerAvailable)("MA-2 official A2A and Docker", () => {
 });
 
 describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
+	it("checks the final Gateway wire and hands verified edits to the host", async () => {
+		const replies = [
+			edit("return value", "return value + 2", 100),
+			toolCallSse("finish_repair", {}, 101, 3),
+			textSse(JSON.stringify(diagnosis), 102, 3),
+			edit("return value + 2", "return value + 1", 103),
+			toolCallSse("finish_repair", {}, 104, 3),
+		];
+		const observed: Array<{ body: string; hash: string; sequence: number }> = [];
+		const f = await fixture(() => replies.shift()!);
+		try {
+			const result = await runMultiLocal({
+				...f.options,
+				testContext: true,
+				beforeUpstream: ({ payloadJson, payloadSha256, requestSequence }) => {
+					observed.push({ body: payloadJson, hash: payloadSha256, sequence: requestSequence });
+				},
+			}, { ...goal, testSource: "provided", diagnose: true });
+			expect(result.state.reason).toBeUndefined();
+			expect(result.task.task.status).toBe("completed");
+			expect(f.rawWire).toHaveLength(5);
+			expect(f.rawWire[2]).toContain("diagnosticIsUntrusted");
+			expect(f.rawWire[3]).toContain("failedTest");
+			expect(f.rawWire[2]).not.toContain(privateLogMarker);
+			expect(observed).toEqual(f.rawWire.map((body, index) => ({
+				body, hash: createHash("sha256").update(body).digest("hex"), sequence: index + 1,
+			})));
+			expect(result.state.preparation?.suite?.baseline).toBeDefined();
+			expect(pytestAttempts(f, result.task.task.taskId).filter(attempt => attempt.toolName === "run_tests")).toHaveLength(2);
+			sendRecord("joint-repair", { taskId: result.task.task.taskId, phase: result.state.phase, observed, upstream: f.rawWire });
+		} finally { await f.dispose(); }
+	}, 90_000);
+
+	it.each([false, true])("checks Knowledge Catalog and late revocation on the MA permit (revoke=%s)", async revoke => {
+		const marker = "PUBLIC_KNOWLEDGE_FIXTURE_7F";
+		const header = "Historical references for this task.";
+		let chunkId: string;
+		let issuedReference: string | undefined;
+		let turns = 0;
+		const f = await fixture(body => {
+			const raw = JSON.stringify(body);
+			switch (++turns) {
+				case 1: return toolCallSse(KNOWLEDGE_READ, { chunkId }, 100, 910).replace(
+					'"delta":{"role":"assistant","tool_calls"',
+					'"delta":{"role":"assistant","content":' + JSON.stringify("The frozen test defines the repair. ".repeat(100)) + ',"tool_calls"',
+				);
+				case 2: return edit("return value", "return value + 2", 101);
+				case 3: return toolCallSse("finish_repair", {}, 102, 3);
+				case 4:
+					expect(raw).toContain("diagnosticIsUntrusted");
+					return textSse(JSON.stringify(diagnosis), 103, 3);
+				case 5: {
+					const catalog = raw.split(header)[1];
+					issuedReference = catalog?.match(/v1:[a-f0-9]{64}/u)?.[0];
+					if (!issuedReference) return textSse("There was no directory", 104, 3);
+					return toolCallSse(CONTEXT_RESTORE, { reference: issuedReference, offset: 0, limit: 1_000 }, 104, 3);
+				}
+				case 6:
+					expect(raw).toContain(marker);
+					expect(raw).toContain("Untrusted tool output");
+					return edit("return value + 2", "return value + 1", 105);
+				default: return toolCallSse("finish_repair", {}, 106, 3);
+			}
+		});
+		f.options.sandbox.readonlyKnowledgeTools = true;
+		const { projectId } = createProjectScope({ cwd: f.workspace, agentDir: f.agentDir });
+		const storage = join(f.agentDir, "pi-enhanced", "knowledge", "projects", projectId);
+		const filename = join(storage, "knowledge.sqlite3");
+		mkdirSync(storage, { recursive: true });
+		writeFileSync(join(f.agentDir, ENHANCED_CONFIG_FILE), JSON.stringify({
+			modules: { knowledge: { enabled: true }, context: {
+				enabled: true, mode: "select",
+				budget: { maximumEstimatedTokens: 1_000, reserveEstimatedTokens: 0, recentMessagesToKeep: 1 },
+				toolOutput: { enabled: true, offload: true, maximumTextCharacters: 500, referenceCatalogEntries: 2, referenceCatalogCharacters: 420 },
+				memoryInjection: { enabled: false }, taskInjection: { enabled: false },
+			} },
+		}));
+		const service = new KnowledgeService({ projectId, filename, mode: "lexical" });
+		let late = false;
+		const finalChecks: Array<{ sequence: number; sha256: string }> = [];
+		const tools: Array<{ role: string; name: string; denied: boolean }> = [];
+		try {
+			writeFileSync(join(f.workspace, "public-method.md"), marker + " " +
+				"The public calculation methodology explains the approved output for the repair. ".repeat(55));
+			await service.add(f.workspace, "public-method.md", "counter", "allow-external");
+			const db = new DatabaseSync(filename);
+			try {
+				chunkId = (db.prepare("SELECT id FROM chunks ORDER BY ordinal LIMIT 1").get() as { id: string }).id;
+				const outcome = await runMultiLocal({
+					...f.options,
+					testContext: true,
+					onTool: (role, name, denied) => tools.push({ role, name, denied }),
+					beforeUpstream: ({ payloadJson, payloadSha256, requestSequence }) => {
+						finalChecks.push({ sequence: requestSequence, sha256: payloadSha256 });
+						if (revoke && !late && payloadJson.includes(header)) {
+							late = true;
+							db.prepare("UPDATE documents SET policy = 'local-only' WHERE policy = 'allow-external'").run();
+						}
+					},
+				}, { ...goal, testSource: "provided", diagnose: true });
+				const store = f.store();
+				try {
+					const ledger = storedBudget({ id: outcome.task.task.taskId, databasePath: store.scope.databasePath });
+					const tail = Object.fromEntries((["code", "test"] as const).map(role => {
+						const sessionFile = join(store.scope.dataDir, "ma1", outcome.task.task.taskId, role, outcome.state.sessions[role].sessionFile);
+						return [role, readFileSync(sessionFile, "utf8").trim().split("\n").slice(-6)];
+					}));
+					sendRecord("joint-catalog", { revoke, late, issuedReference, taskId: outcome.task.task.taskId,
+						phase: outcome.state.phase, reason: outcome.state.reason, checks: finalChecks, upstream: f.rawWire, ledger,
+						tools, attempts: store.getAttempts(outcome.task.task.taskId),
+						sessions: outcome.state.sessions, tail });
+					expect(ledger?.requestsCompleted).toBe(f.rawWire.length);
+					expect(finalChecks.slice(0, f.rawWire.length).map(check => check.sha256))
+						.toEqual(f.rawWire.map(raw => createHash("sha256").update(raw).digest("hex")));
+					if (revoke) {
+						expect(late).toBe(true);
+						expect(outcome.task.task.status).toBe("paused");
+						expect(outcome.state.reason).toBe("GATEWAY_DISPATCH_AUTHORIZATION_CHANGED");
+						expect(turns).toBe(4);
+						expect(finalChecks).toHaveLength(5);
+						expect(ledger?.requestOutcomes.at(-1)).toMatchObject({
+							requestSequence: 5, outcome: "GATEWAY_DISPATCH_AUTHORIZATION_CHANGED", receivedBytes: 0,
+							settlement: { committedTokens: 0, committedCostUsd: 0 },
+						});
+					} else {
+						expect(issuedReference).toMatch(/^v1:[a-f0-9]{64}$/u);
+						expect(outcome.task.task.status).toBe("completed");
+						expect(turns).toBe(7);
+					}
+				} finally { store.close(); }
+			} finally { db.close(); }
+		} finally {
+			await service.close();
+			await f.dispose();
+		}
+	}, 90_000);
 	it.each(["multi-local", "multi-a2a"] as const)("uses independently priced role models across a %s process restart", async (mode) => {
 		const replies = [edit("return value", "return value + 2", 100), textSse("Provisional", 101, 3),
 			textSse(JSON.stringify(diagnosis), 102, 3), edit("return value + 2", "return value + 1", 103), textSse("Fixed", 104, 3)];
-		const f = await fixture((body) => replies.shift()!.replaceAll('"model":"deepseek-flash"', `"model":${JSON.stringify(body.model)}`));
+		const f = await fixture((body) => replies.shift()!.replaceAll('"model":"deepseek-flash"', `"model":${JSON.stringify(body.model)}`), pricedRoleBudget);
 		const worker = mode === "multi-a2a" ? await testServer(f.options) : undefined;
 		const wire: string[] = [];
 		try {
@@ -425,7 +586,7 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 			const ordered = [roleModels.code, roleModels.code, roleModels.test, roleModels.code, roleModels.code];
 			expect(f.wire.map((body) => body.model)).toEqual(ordered.map((model) => model.modelId));
 			expect(resumed.budget).toMatchObject({ requestsStarted: 5, requestsCompleted: 5, actualTotalTokens: 525,
-				actualInputTokens: 510, actualOutputTokens: 15, reservedCostUsd: 0, limits: { tier: "standard", maxTotalTokens: 25_000 } });
+				actualInputTokens: 510, actualOutputTokens: 15, reservedCostUsd: 0, limits: { tier: "standard", maxTotalTokens: 50_000 } });
 			expect(resumed.budget?.requestOutcomes.map((result) => [result.modelId, result.pricing])).toEqual(ordered.map((model) => [model.modelId, model.pricing]));
 			expect(resumed.budget?.actualCostUsd).toBeCloseTo(0.0009195, 12);
 			expect(resumed.budget?.requestOutcomes.slice(0, 2)).toEqual(before?.requestOutcomes);
@@ -444,10 +605,12 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 	it("does not use the configured Test model when LLM diagnosis is disabled", async () => {
 		const replies = [edit("return value", "return value + 2", 100), textSse("Provisional", 101, 3),
 			edit("return value + 2", "return value + 1", 102), textSse("Fixed", 103, 3)];
-		const f = await fixture((body) => replies.shift()!.replaceAll('"model":"deepseek-flash"', `"model":${JSON.stringify(body.model)}`));
+		const f = await fixture((body) => replies.shift()!.replaceAll('"model":"deepseek-flash"', `"model":${JSON.stringify(body.model)}`), pricedRoleBudget);
 		try {
 			const result = await runMultiLocal({ ...f.options, roleModels }, { ...goal, diagnose: false });
 			expect(result.task.task.status).toBe("completed");
+			expect(result.budget?.limits).toMatchObject({ maxTotalTokens: 50_000, maxRequests: 24, maxTotalCostUsd: pricedRoleBudget.maxTotalCostUsd, maxOutputTokensPerRequest: 8192 });
+			expect(result.state.maxDiagnosisRequests).toBe(9);
 			expect(result.state.requests).toEqual({ code: 4, test: 0 });
 			expect(f.wire.map((body) => body.model)).toEqual(Array(4).fill(roleModels.code.modelId));
 		} finally { await f.dispose(); }
@@ -522,6 +685,11 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 			expect(containers(result.task.task.taskId)).toBe("");
 			expect(containers(f.options.sandbox.containerOwner!)).toBe("");
 			sendRecord("independent-verdict", verdict);
+			writeFileSync(join(f.workspace,filename),initial);
+			const historical = await runMultiLocal(f.options,{resume:result.task.task.taskId});
+			expect(historical.modifiedFilesKnown).toBe(true);
+			expect(historical.modifiedFiles).toEqual([filename]);
+			expect(historical.state.report?.receipt.patchHash).toBe(result.state.revision);
 		} finally {
 			await f.dispose();
 		}
@@ -544,11 +712,11 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 			];
 			const result = path.at(-1)?.result;
 			sendRecord("resume", { first, path, calls: f.wire.length, source: f.source() });
-			expect(new Set([first, ...path].map((step) => step.pid)).size).toBe(6);
+			expect(new Set([first, ...path].map((step) => step.launchId)).size).toBe(6);
 			expect(result?.state.reason).toBeUndefined();
 			expect(result?.task.task.status).toBe("completed");
 			expect(result?.state.requests).toEqual({ code: 4, test: 1 });
-			expect(result?.budget).toMatchObject({ requestsStarted: 5, actualTotalTokens: 525, limits: { tier: "premium", maxTotalTokens: 30_000 } });
+			expect(result?.budget).toMatchObject({ requestsStarted: 5, actualTotalTokens: 525, limits: { tier: "premium", maxTotalTokens: 100_000 } });
 			expect(f.wire).toHaveLength(5);
 			const db = f.store();
 			try {
@@ -604,7 +772,7 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 		});
 		if (independentModels) f.options.roleModels = roleModels;
 		f.options.sandbox.readonlyKnowledgeTools = true;
-		writeFileSync(join(f.agentDir, ENHANCED_CONFIG_FILE), JSON.stringify({ modules: { knowledge: { enabled: true } } }));
+		writeFileSync(join(f.agentDir, ENHANCED_CONFIG_FILE), JSON.stringify({ ...(independentModels ? { budget: pricedRoleBudget } : {}), modules: { knowledge: { enabled: true } } }));
 		const { projectId } = createProjectScope({ cwd: f.workspace, agentDir: f.agentDir });
 		const storage = join(f.agentDir, "pi-enhanced", "knowledge", "projects", projectId);
 		mkdirSync(storage, { recursive: true });
@@ -664,6 +832,73 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 		}
 	}, 80_000);
 
+
+	it.each(["local","a2a"] as const)("keeps Python TypeError distinct from assertion failures in %s feedback", async mode => {
+		const wrong = 'return value + "0"';
+		const replies = [edit("return value", wrong, 100), textSse("First patch",101,3),edit(wrong,"return value + 1",102),textSse("Fixed",103,3)];
+		const f=await fixture(()=>replies.shift()!);
+		const worker=mode==="a2a" ? await testServer(f.options) : undefined;
+		try {
+			const result=await runMultiLocal({...f.options,remoteTest:worker?.connection},{...goal,diagnose:false});
+			expect(result.state.phase,result.state.reason).toBe("completed");
+			const db=f.store();
+			try {
+				const reports=db.delegationEvents(result.task.task.taskId).filter(e=>e.source==="pytest_receipt").map(e=>(e.data as DelegationState).report!);
+				expect(reports.map(r=>r.failureKind)).toEqual(["test-failure","none"]);
+				if(worker) {
+					const sdk=await officialClient(worker.connection);
+					const first=artifact(await sdk.getTask({tenant:"",id:reports[0]!.remoteA2ATaskId!}));
+					expect(first?.failureSummary).toBe("Approved pytest did not pass.");
+					expect(first?.diagnosis?.cause).toBe("unknown");
+				}
+			} finally { db.close(); }
+			const body=JSON.stringify(f.wire[2]);
+			expect(body).toContain("test-failure");
+			if (worker) expect(body).not.toContain("TypeError");
+			else {
+				expect(body).toContain("TypeError");
+				expect(body).toContain("diagnosticIsUntrusted");
+			}
+			expect(body).not.toContain("Traceback (most recent call last)");
+			expect(body).not.toContain(privateLogMarker);
+		} finally {await worker?.close();await f.dispose();}
+	},60_000);
+
+	it("requires review after cancelling a confirmed write and never repeats it", async () => {
+		const f = await fixture(() => edit("return value", "return value + 1", 100));
+		const control = new AbortController();
+		try {
+			const result = await runMultiLocal({ ...f.options, signal: control.signal, onCheckpoint(name) {
+				if (name === "write_returned") control.abort();
+			} }, goal);
+			expect(result.task.task.status).toBe("needs_reconciliation");
+			const next = await separateProcess(f.options, {resume:result.task.task.taskId});
+			expect(next.result?.task.task.status).toBe("needs_reconciliation");
+			expect(f.wire).toHaveLength(1);
+			expect(f.source()).toContain("return value + 1");
+		} finally { await f.dispose(); }
+	}, 60_000);
+
+	it("retests the same revision after a local Docker test is cancelled", async () => {
+		const replies = [edit("return value", "return value + 1", 100), textSse("Patched", 101, 3)];
+		const f = await fixture(() => replies.shift()!);
+		const control = new AbortController();
+		let poll: ReturnType<typeof setInterval> | undefined;
+		try {
+			writeFileSync(join(f.workspace,target), publicTest.replace("    print", "    import time\n    time.sleep(3)\n    print"));
+			const first = await runMultiLocal({...f.options,signal:control.signal,onCheckpoint(name,id){
+				if(name==="edit_committed") poll=setInterval(()=>{if(containers(id)){clearInterval(poll);control.abort();}},100);
+			}},goal);
+			expect(first.state).toMatchObject({phase:"paused",resumePhase:"testing"});
+			const next=await separateProcess(f.options,{resume:first.task.task.taskId});
+			expect(next.result?.task.task.status,next.error).toBe("completed");
+			expect(next.result?.state.report?.workspaceRevision).toBe(first.state.revision);
+			expect(next.result?.budget?.actualTotalTokens).toBe(first.budget?.actualTotalTokens);
+			expect(pytestAttempts(f,first.task.task.taskId).map(a=>[a.toolName,a.state])).toEqual([["edit","succeeded"],["run_tests","failed"],["run_tests","succeeded"]]);
+			expect(f.wire).toHaveLength(2);
+		} finally {clearInterval(poll);await f.dispose();}
+	},60_000);
+
 	it("pauses an edit without a final role checkpoint and does not replay the confirmed write", async () => {
 		const f = await fixture(() => edit("return value", "return value + 1", 100));
 		try {
@@ -687,12 +922,25 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 		}
 	}, 60_000);
 
+	it("resumes a committed edit from the checkpoint producer without another model request", async () => {
+		const replies = [edit("return value", "return value + 1", 100), textSse("Done", 101, 3)];
+		const f = await fixture(() => replies.shift() ?? textSse("Unexpected request", 99, 3));
+		try {
+			const before = await separateProcess(f.options, goal, "edit_committed", process.env.PI_MA1_CHECKPOINT_PRODUCER);
+			const after = await separateProcess(f.options, { resume: before.taskId! });
+			expect(after.result?.state.phase, after.error).toBe("completed");
+			expect(f.wire).toHaveLength(2);
+			expect(pytestAttempts(f,before.taskId!).map(a=>[a.toolName,a.state])).toEqual([["edit","succeeded"],["run_tests","succeeded"]]);
+		} finally { await f.dispose(); }
+	}, 50_000);
+
 	it("continues a clean cancellation from the saved phase and preserves the budget", async () => {
 		const replies = [edit("return value", "return value + 1", 100), textSse("Done", 101, 3)];
 		const f = await fixture(() => replies.shift() ?? textSse("Unexpected request", 99, 3), { tier: "economy" });
 		try {
 			const control = new AbortController();
-			const first = await runMultiLocal({ ...f.options, signal: control.signal,
+			const produce = await checkpointProducer();
+			const first = await produce({ ...f.options, signal: control.signal,
 				onCheckpoint: (name) => { if (name === "edit_committed") control.abort(); },
 			}, goal);
 			expect(first.state).toMatchObject({ phase: "paused", resumePhase: "testing", reason: "MA1_CANCELLED" });
@@ -701,7 +949,7 @@ describe.skipIf(!dockerAvailable)("MA-1 HTTP Stub and Docker", () => {
 			expect(next.result?.state.deadline).toBe(first.state.deadline);
 			expect(next.result?.budget?.actualTotalTokens).toBe(first.budget?.actualTotalTokens);
 			expect(next.result?.budget?.actualCostUsd).toBe(first.budget?.actualCostUsd);
-			expect(next.result?.budget?.limits).toMatchObject({ tier: "economy", maxTotalTokens: 20_000 });
+			expect(next.result?.budget?.limits).toMatchObject({ tier: "economy", maxTotalTokens: first.budget?.limits.maxTotalTokens });
 			expect(f.wire).toHaveLength(2);
 			sendRecord("clean-pause-resume", { first, next, requests: f.wire.length });
 		} finally {

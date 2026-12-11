@@ -11,6 +11,9 @@ interface SourceRegistry {
 	knowledge: WeakMap<Session, () => KnowledgeService | undefined>;
 	legacyBoundaries: WeakMap<Session, number>;
 	memoryViews: WeakSet<ToolResult>;
+	knowledgeHints?: WeakMap<object, { reference: string; host: boolean }>;
+	referenceCatalogs?: WeakMap<Session, AgentMessage>;
+	knowledgeOnlyPaging?: WeakSet<Session>;
 }
 
 // Pi loads separate extension entry points with separate module caches. The registry
@@ -27,3 +30,15 @@ host[key] ??= {
 };
 
 export const sourceRegistry = host[key];
+// Only details objects created for this request can carry a Knowledge paging hint.
+export const knowledgeHints = (sourceRegistry.knowledgeHints ??= new WeakMap());
+export const REFERENCE_CATALOG_TYPE = "pi-enhanced-context-reference-catalog";
+// A saved or model-supplied message cannot impersonate the current Context projection.
+export const referenceCatalogs = (sourceRegistry.referenceCatalogs ??= new WeakMap());
+export const knowledgeOnlyPaging = (sourceRegistry.knowledgeOnlyPaging ??= new WeakSet());
+
+export function withKnowledgeHint(details: ToolResult["details"], hint: { reference: string; host: boolean }) {
+	const view = details && typeof details === "object" ? structuredClone(details) : {};
+	knowledgeHints.set(view, hint);
+	return view;
+}

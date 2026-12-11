@@ -42,6 +42,93 @@ describe("Batch H hard budget gateway", () => {
 	const flash: BudgetGatewayModel = { ...pro, modelId: "stub-flash", maxOutputTokens: 512,
 		pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } };
 
+	it.each([
+		{ delta: { reasoning_content: "PRIVATE", content: "" }, details: false, visible: false, tokens: 0 },
+		{ delta: { reasoning: "PRIVATE", content: "PRIVATE" }, details: false, visible: true, tokens: undefined },
+		{ delta: { reasoning: "PRIVATE", content: "PRIVATE" }, details: true, visible: true, tokens: 3 },
+		{ delta: { reasoning: "PRIVATE", content: "PRIVATE", tool_calls: [{ id: "PRIVATE" }] },
+			details: true, visible: true, tokens: undefined },
+	])("tracks streamed content without storing text or counting tool arguments as visible tokens %#", async (sample) => {
+		const upstream = await mockUpstream(async (_request, response) => {
+			response.write("data: " + JSON.stringify({ choices: [{ delta: sample.delta }] }) + "\n\n");
+			response.end("data: " + JSON.stringify({ choices: [{ finish_reason: "length", delta: {} }],
+				usage: { prompt_tokens: 12, completion_tokens: 10,
+					...(sample.details && { completion_tokens_details: { reasoning_tokens: 7 } }) } }) + "\n\ndata: [DONE]\n\n");
+		});
+		const gateway = await gatewayFor(upstream.url, baseLimits);
+		expect(await (await callGateway(gateway.url, "client-token")).text()).toContain("[DONE]");
+		const [receipt] = gateway.status().requestOutcomes;
+		expect(receipt).toMatchObject({ sawReasoning: true, sawVisibleText: sample.visible });
+		expect(receipt.visibleTextTokens).toBe(sample.tokens);
+		expect(JSON.stringify(receipt)).not.toContain("PRIVATE");
+	});
+
+	it("reserves future role calls at their own rates and records sanitized completion metadata", async () => {
+		const sent: unknown[] = [];
+		const upstream = await mockUpstream(async (_request, response, body) => {
+			sent.push(body.max_tokens);
+			response.end("data: " + JSON.stringify({ model: body.model, choices: [{ finish_reason: "length",
+				delta: { reasoning_content: "PRIVATE", tool_calls: [{ id: "PRIVATE" }] } }],
+				usage: { prompt_tokens: 20, completion_tokens: 10, completion_tokens_details: { reasoning_tokens: 8 } },
+			}) + "\n\ndata: [DONE]\n\n");
+		});
+		const future = [{ modelId: pro.modelId, inputTokens: 9_500, outputTokens: 160 }];
+		const gateway = await startBudgetGateway({ runId: "role-budget", upstreamBaseUrl: upstream.url,
+			upstreamApiKey: "local", clientToken: "client-token", adminToken: "admin-token",
+			allowedModel: flash.modelId, pricing: flash.pricing, models: [pro, flash],
+			limits: { ...baseLimits, maxRequests: 2, maxTotalCostUsd: 0.02, minOutputTokensPerRequest: 32 },
+			requestBudgetPolicy: () => ({ maxOutputTokens: 140, minOutputTokens: 96, future }),
+		});
+		running.push(gateway);
+		const call = () => callGateway(gateway.url, "client-token", { model: flash.modelId });
+		future[0].outputTokens = 193;
+		expect(await (await call()).json()).toEqual({ error: "GATEWAY_FUTURE_OUTPUT_LIMIT" });
+		future[0].outputTokens = 160;
+		future[0].inputTokens = 10_000;
+		expect(await (await call()).json()).toEqual({ error: "GATEWAY_FUTURE_MODEL_CONTEXT_LIMIT" });
+		future[0].inputTokens = 9_500;
+		expect(await (await call()).json()).toEqual({ error: "GATEWAY_FUTURE_COST_BUDGET" });
+		expect(sent).toHaveLength(0);
+		future[0].inputTokens = 6_000;
+		expect(await (await call()).text()).toContain("[DONE]");
+		expect(sent).toEqual([140]);
+		expect(gateway.status().requestOutcomes[0]).toMatchObject({ actualMaxTokens: 140, modelStopReason: "length",
+			modelRequestedTools: true, reasoningTokens: 8, nonReasoningCompletionTokens: 2,
+			reservationDiagnostics: { minimumOutputTokens: 96, futureReservedRequests: 1, futureReservedTokens: 6160 } });
+		expect(JSON.stringify(gateway.status())).not.toContain("PRIVATE");
+		expect(await (await call()).json()).toEqual({ error: "GATEWAY_FUTURE_REQUEST_BUDGET" });
+		expect(sent).toHaveLength(1);
+	});
+
+	it("uses current serialized input and future tokens to reduce the role cap or deny below its minimum", async () => {
+		const caps: unknown[] = [];
+		const upstream = await mockUpstream(async (_request, response, body) => {
+			caps.push(body.max_tokens);
+			response.end('data: {"model":"stub-flash","usage":{"prompt_tokens":12,"completion_tokens":3}}\n\ndata: [DONE]\n\n');
+		});
+		const future = [{ modelId: pro.modelId, inputTokens: 1, outputTokens: 128 }];
+		const gateway = await startBudgetGateway({ runId: "future-tokens", upstreamBaseUrl: upstream.url,
+			upstreamApiKey: "local", clientToken: "client-token", adminToken: "admin-token", models: [pro, flash],
+			allowedModel: flash.modelId, pricing: flash.pricing,
+			limits: { ...baseLimits, maxTotalTokens: 12_000, minOutputTokensPerRequest: 64 },
+			requestBudgetPolicy: () => ({ stage: "generation", maxOutputTokens: 240, minOutputTokens: 128, future }),
+		});
+		running.push(gateway);
+		const payload = { model: flash.modelId, messages: [{ role: "user", content: "test" }], stream: true };
+		const estimate = gateway.preview!(payload).diagnostics.inputTokenUpperBound;
+		future[0].inputTokens = 12_000 - estimate - 128 - 127;
+		const call = () => callGateway(gateway.url, "client-token", payload);
+		expect(await (await call()).json()).toEqual({ error: "GATEWAY_FUTURE_TOKEN_BUDGET" });
+		expect(caps).toHaveLength(0);
+		future[0].inputTokens -= 32;
+		expect(await (await call()).text()).toContain("[DONE]");
+		expect(caps).toEqual([159]);
+		const outcome = gateway.status().requestOutcomes[0];
+		expect(outcome.reservationDiagnostics.stage).toBe("generation");
+		expect(outcome.reasoningTokens).toBeUndefined();
+		expect(outcome.nonReasoningCompletionTokens).toBeUndefined();
+	});
+
 	it("whitelists explicit role models and settles their trusted rates on one ledger", async () => {
 		const wire: Record<string, unknown>[] = [];
 		const upstream = await mockUpstream(async (_request, response, body) => {
@@ -53,7 +140,7 @@ describe("Batch H hard budget gateway", () => {
 		const gateway = await startBudgetGateway({
 			runId: "role-pricing", upstreamBaseUrl: upstream.url, upstreamApiKey: "local", clientToken: "client-token",
 			adminToken: "admin-token", allowedModel: pro.modelId, pricing: pro.pricing, models: [pro, flash],
-			limits: { ...baseLimits, tier: "standard", maxTotalTokens: 25_000, maxTotalCostUsd: 0.03,
+			limits: { ...baseLimits, tier: "standard", maxTotalTokens: 30_000, maxTotalCostUsd: 0.03,
 				maxOutputTokensPerRequest: 512, minOutputTokensPerRequest: 128, maxRequests: 2 },
 		});
 		running.push(gateway);
@@ -98,7 +185,7 @@ describe("Batch H hard budget gateway", () => {
 				"\n\ndata: [DONE]\n\n",
 			);
 		});
-		const limits = { ...baseLimits, tier: "standard" as const, maxTotalTokens: 25_000,
+		const limits = { ...baseLimits, tier: "standard" as const, maxTotalTokens: 30_000,
 			maxTotalCostUsd: 0.03, maxOutputTokensPerRequest: 512, maxRequests: 8 };
 		const gateway = await startBudgetGateway({ runId: "ccr-confirm-" + allow,
 			upstreamBaseUrl: upstream.url, upstreamApiKey: "local", clientToken: "client-token",
@@ -131,7 +218,7 @@ describe("Batch H hard budget gateway", () => {
 				return true;
 			},
 		};
-		const reportTest = registerAdaptiveRouter(plugin as never, () => versions, () => ["test_calc.py"], (path) => path);
+		const reportTest = registerAdaptiveRouter(plugin as never, () => versions, () => ["test_calc.py"], (path) => path, () => ({allowed: true, reason: "stub_budget_available"}));
 		await events.get("session_start")!({ reason: "startup" }, ctx);
 		await events.get("before_agent_start")!({}, ctx);
 		const emitTurn = async (name: string, id: string) => {
@@ -242,19 +329,24 @@ describe("Batch H hard budget gateway", () => {
 	it("keeps the Premium output cap and checks authorization again at upstream dispatch", async () => {
 		let bytes = 0;
 		let allow = true;
+		let checkedBody: string | undefined;
 		const upstream = await mockUpstream(async (_request, response, body) => {
 			bytes += Buffer.byteLength(JSON.stringify(body));
 			expect(body.max_tokens).toBe(512);
+			expect(checkedBody).toBe(JSON.stringify(body));
 			response.writeHead(200, { "Content-Type": "text/event-stream" });
 			response.end('data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\ndata: [DONE]\n\n');
 		});
 		const gateway = await startBudgetGateway({
 			runId: "premium-dispatch-check", upstreamBaseUrl: upstream.url, upstreamApiKey: "local",
 			clientToken: "client-token", adminToken: "admin-token", allowedModel: "deepseek-flash",
-			limits: { ...baseLimits, tier: "premium", maxTotalTokens: 30_000, maxTotalCostUsd: TASK_BUDGET_DEFAULTS.maxTotalCostUsd,
+			limits: { ...baseLimits, tier: "premium", maxTotalTokens: 50_000, maxTotalCostUsd: TASK_BUDGET_DEFAULTS.maxTotalCostUsd,
 				maxOutputTokensPerRequest: TASK_BUDGET_DEFAULTS.maxOutputTokensPerRequest },
 			pricing: { inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 },
-			dispatchCheck: permit => permit === "local-permit" ? () => { if (!allow) throw new Error("revoked"); } : undefined,
+			dispatchCheck: permit => permit === "local-permit" ? (_model, serializedBody) => {
+				checkedBody = serializedBody;
+				if (!allow) throw new Error("revoked");
+			} : undefined,
 		});
 		running.push(gateway);
 		const request = (content: string) => fetch(`${gateway.url}/v1/chat/completions`, {
@@ -274,7 +366,7 @@ describe("Batch H hard budget gateway", () => {
 		const paid = await startBudgetGateway({
 			runId: "premium-cost-check", upstreamBaseUrl: upstream.url, upstreamApiKey: "local", clientToken: "client-token",
 			adminToken: "admin-token", allowedModel: "deepseek-flash",
-			limits: { ...baseLimits, tier: "premium", maxTotalTokens: 30_000, maxTotalCostUsd: 0.00001 },
+			limits: { ...baseLimits, tier: "premium", maxTotalTokens: 50_000, maxTotalCostUsd: 0.00001 },
 			pricing: { inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 },
 		});
 		running.push(paid);

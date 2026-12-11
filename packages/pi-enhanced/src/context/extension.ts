@@ -1,13 +1,20 @@
+import { createTestStageContext, type TestContextEvent, type TestStageContext } from "./test-stage.ts";
 import { Type } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { currentKnowledgePageText } from "../knowledge/request-policy.ts";
 import { currentAccess } from "../memory/disclosure.ts";
 import { requestScopedMemoryReader } from "../memory/reader.ts";
 import { SANDBOX_RESTORE_CHECK } from "../sandbox/protocol.ts";
-import { requestScopedTaskReader } from "../task-manager/reader.ts";
+import { currentScopedTaskReader, requestScopedTaskReader } from "../task-manager/reader.ts";
 import { type AgentBudgetWorkflow, registerAgentBudgetWorkflow } from "./budget-workflow.ts";
 import { loadContextConfig } from "./config.ts";
-import type { ContextDiagnostics, ContextMessage, ContextModuleConfig, ContextRuntimeState } from "./contracts.ts";
+import type {
+	ContextDiagnostics,
+	ContextMessage,
+	ContextModuleConfig,
+	ContextRuntimeState,
+	ToolOutputProtection,
+} from "./contracts.ts";
 import {
 	CONTEXT_ORIGIN,
 	CONTEXT_RESTORE,
@@ -15,15 +22,19 @@ import {
 	contextPageText,
 	MAX_RESTORE_CHARACTERS,
 	restoreContextPage,
+	storedResults,
 } from "./offload.ts";
+import { createOutputPayloadCheck } from "./output-dispatch.ts";
 import { registerContextPagePolicy, registerMemoryContextPolicy } from "./request-policy.ts";
 import { type ContextHostRestore, ContextRuntime } from "./runtime.ts";
 import { installSessionBudget, type SessionBudgetProvider } from "./session-budget.ts";
 import { POLICY } from "./source-history.ts";
+import { knowledgeOnlyPaging, referenceCatalogs } from "./source-registry.ts";
 import { deduplicateRuntimeReads } from "./tool-output.ts";
 
 export interface ContextExtensionOptions {
 	agentDir?: string;
+	knowledgeOnlyRestore?: true;
 	requestBudget?: AgentBudgetWorkflow;
 	budgetProvider?: SessionBudgetProvider;
 	hostRestore?: ContextHostRestore;
@@ -31,13 +42,26 @@ export interface ContextExtensionOptions {
 	onView?: (before: readonly ContextMessage[], after: readonly ContextMessage[]) => void;
 }
 
-export function createContextExtension(options: ContextExtensionOptions = {}): (pi: ExtensionAPI) => void {
+export function createContextExtension(
+	options: ContextExtensionOptions | { testStage: TestStageContext; onApplied?: (event: TestContextEvent) => void } = {},
+): (pi: ExtensionAPI) => void {
+	// The Test profile has no reader brokers, restore commands or model budget of its own.
+	if ("testStage" in options) return createTestStageContext(options.testStage, options.onApplied);
 	return (pi) => registerContextExtension(pi, options);
 }
 
 function registerContextExtension(pi: ExtensionAPI, options: ContextExtensionOptions): void {
 	registerMemoryContextPolicy(pi);
 	let runtime: ContextRuntime | undefined;
+	let pending:
+		| {
+				items: readonly ToolOutputProtection[];
+				manager: ExtensionContext["sessionManager"];
+				sessionId: string;
+				leaf: string | null;
+				runtime: ContextRuntime;
+		  }
+		| undefined;
 	const access = (ctx: ExtensionContext) => currentAccess(pi.events, ctx, pi.getActiveTools());
 	const directRestoreAllowed = () => {
 		let allowed = pi.getActiveTools().includes(CONTEXT_RESTORE);
@@ -94,6 +118,9 @@ function registerContextExtension(pi: ExtensionAPI, options: ContextExtensionOpt
 	};
 
 	const start = (ctx: ExtensionContext): void => {
+		pending = undefined;
+		referenceCatalogs.delete(ctx.sessionManager);
+		if (options.knowledgeOnlyRestore) knowledgeOnlyPaging.add(ctx.sessionManager);
 		runtime?.close();
 		hostRestorationReported = false;
 		generation += 1;
@@ -121,12 +148,14 @@ function registerContextExtension(pi: ExtensionAPI, options: ContextExtensionOpt
 		registerRestore(runtime.offloadEnabled);
 		registerContextPagePolicy(
 			ctx,
-			(host) => !!runtime?.offloadEnabled && (directRestoreAllowed() || (host && !!options.hostRestore)),
+			(host) => !!runtime?.offloadEnabled && (host ? !!options.hostRestore : directRestoreAllowed()),
 		);
 	};
 
 	pi.on("session_start", (_event, ctx) => start(ctx));
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (_event, ctx) => {
+		pending = undefined;
+		referenceCatalogs.delete(ctx.sessionManager);
 		runtime?.close();
 		runtime = undefined;
 		registerRestore(false);
@@ -162,7 +191,65 @@ function registerContextExtension(pi: ExtensionAPI, options: ContextExtensionOpt
 			// Capture metadata is optional. The native tool result is always retained.
 		}
 	});
-	pi.on("before_provider_request", ({ payload }, ctx) => {
+	pi.on("model_request_policy", (event, ctx) => {
+		if (event.phase !== "dispatch") return;
+		const request = pending;
+		pending = undefined;
+		if (!request) return;
+		const deny = () => {
+			throw new Error("Protected Context source or recovery channel changed before dispatch");
+		};
+		const beforeSend = () => {
+			if (
+				runtime !== request.runtime ||
+				!ctx.isProjectTrusted() ||
+				ctx.sessionManager !== request.manager ||
+				request.manager.getSessionId() !== request.sessionId ||
+				request.manager.getLeafId() !== request.leaf
+			)
+				deny();
+			const current = access(ctx);
+			// Verification and reconciliation can retain a tool's current-turn output.
+			// Their task state grants no Memory disclosure or session paging rights.
+			const rawTask = !current.task && request.items.some((item) => item.taskId && !item.entryId && !item.reference)
+				? currentScopedTaskReader(pi.events, ctx)?.getActiveNow?.()
+				: undefined;
+			const verificationTaskId =
+				rawTask?.sessionId === request.sessionId &&
+				(rawTask.status === "verifying" || rawTask.status === "needs_reconciliation") &&
+				(rawTask.branchLeafId === null || request.manager.getBranch().some((entry) => entry.id === rawTask.branchLeafId))
+					? rawTask.taskId
+					: undefined;
+			const origins =
+				request.items.some((item) => item.entryId) && current.task
+					? new Map(storedResults(ctx, current.task.taskId, current).map((item) => [item.entryId, item]))
+					: undefined;
+			for (const item of request.items) {
+				const taskId = current.task?.taskId ?? (!item.entryId && !item.reference ? verificationTaskId : undefined);
+				if (item.taskId && taskId !== item.taskId) deny();
+				if (item.taskRevision !== undefined && current.task?.revision !== item.taskRevision) deny();
+				if (item.reference && !(item.hostRestore ? options.hostRestore : directRestoreAllowed())) deny();
+				if (item.entryId) {
+					const stored = origins?.get(item.entryId);
+					if (
+						!stored ||
+						stored.message.toolCallId !== item.toolCallId ||
+						stored.message.toolName !== item.toolName ||
+						(item.reference && stored.reference !== item.reference)
+					)
+						deny();
+				}
+			}
+		};
+		beforeSend();
+		return {
+			messages: event.messages,
+			isolateTransport: true,
+			beforeSend,
+			checkPayload: createOutputPayloadCheck(request.items, event.messages),
+		};
+	});
+	pi.on("before_provider_request", ({ payload, acceptsPayload }, ctx) => {
 		if (
 			runtime?.state !== "ready" ||
 			runtime.config.mode !== "select" ||
@@ -171,7 +258,8 @@ function registerContextExtension(pi: ExtensionAPI, options: ContextExtensionOpt
 			!ctx.isProjectTrusted()
 		)
 			return;
-		return deduplicateRuntimeReads(payload);
+		const candidate = deduplicateRuntimeReads(payload);
+		return candidate && acceptsPayload?.(candidate) !== false ? candidate : undefined;
 	});
 	const requestBudget =
 		options.requestBudget ?? installSessionBudget(pi, options.agentDir ?? getAgentDir(), options.budgetProvider);
@@ -188,6 +276,8 @@ function registerContextExtension(pi: ExtensionAPI, options: ContextExtensionOpt
 	}
 
 	pi.on("context", async (event, ctx) => {
+		pending = undefined;
+		referenceCatalogs.delete(ctx.sessionManager);
 		const current = runtime;
 		if (!current) return undefined;
 		const hostRestore = options.hostRestore;
@@ -209,6 +299,19 @@ function registerContextExtension(pi: ExtensionAPI, options: ContextExtensionOpt
 				},
 			},
 			access,
+			(type, data) => pi.appendEntry(type, data),
+			(items, catalog) => {
+				if (runtime === current && items.length) {
+					if (catalog) referenceCatalogs.set(ctx.sessionManager, catalog);
+					pending = {
+						items,
+						runtime: current,
+						manager: ctx.sessionManager,
+						sessionId: ctx.sessionManager.getSessionId(),
+						leaf: ctx.sessionManager.getLeafId(),
+					};
+				}
+			},
 		);
 		try {
 			options.onView?.(event.messages, messages ?? event.messages);

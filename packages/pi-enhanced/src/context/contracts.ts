@@ -1,6 +1,27 @@
 import type { ContextEvent } from "@earendil-works/pi-coding-agent";
 
 export type ContextMessage = ContextEvent["messages"][number];
+/** Request-local evidence for selection and dispatch; never read from message details or JSONL. */
+export interface ToolOutputProtection {
+	toolCallId: string;
+	toolName: string;
+	textDigest: string;
+	reference?: string;
+	entryId?: string;
+	taskId?: string;
+	hostRestore?: boolean;
+	carrier?: "checkpoint" | "catalog";
+	taskRevision?: number;
+}
+
+export interface ToolOutputState {
+	representation: "original" | "offloaded" | "truncated";
+	retention: "required" | "recoverable" | "optional";
+	recoveryAvailable: boolean;
+	catalogEligible?: boolean;
+	originalCharacters?: number;
+	protection?: ToolOutputProtection;
+}
 export type ContextMode = "observe" | "select";
 export type ContextRuntimeState = "disabled" | "blocked" | "ready" | "error";
 
@@ -15,10 +36,16 @@ export interface ContextToolOutputConfig {
 	maximumTextCharacters: number;
 	offload?: boolean;
 	deduplicateReads?: boolean;
+	referenceCatalogEntries?: number;
+	referenceCatalogCharacters?: number;
 }
 
 export interface ContextMemoryInjectionConfig {
+	periodRounds?: number;
+	maximumPeriodicQueries?: number;
+	cooldownRounds?: number;
 	enabled: boolean;
+	judgeEvidence?: boolean;
 	maximumRecords: number;
 	maximumTextCharacters: number;
 	readerTimeoutMs: number;

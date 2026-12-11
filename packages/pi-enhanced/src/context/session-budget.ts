@@ -7,12 +7,14 @@ import {
 	type RunningBudgetGateway,
 	startBudgetGateway,
 } from "../../benchmarks/real-agent/budget-gateway.ts";
-import { storedBudget } from "../../benchmarks/real-agent/budget-persistence.ts";
+import { assessRepairBudget, registerRepairBudget } from "../ccr/repair-budget.ts";
+import { storedBudgetSnapshot } from "../../benchmarks/real-agent/budget-persistence.ts";
 import { createProjectScope } from "../memory/project-scope.ts";
 import { loadTaskBudget } from "../shared/config.ts";
 import { TASK_TOKEN_TIERS, type TaskBudgetTier, taskBudgetTier } from "../shared/task-budget.ts";
 import { currentScopedTaskReader } from "../task-manager/reader.ts";
 import type { AgentBudgetWorkflow } from "./budget-workflow.ts";
+import { registerSessionEvidenceBudget } from "./session-evidence-budget.ts";
 
 const gatewayAnchor = "pi-enhanced:budget-scope";
 const ccrWorkflowChannel = "pi-enhanced:ccr-budget-workflow";
@@ -106,7 +108,7 @@ export function installSessionBudget(
 	const manages = (modelId: string) =>
 		host.models ? host.models.some((model) => model.modelId === modelId) : modelId === host.model;
 	const clientToken = randomUUID();
-	const permits = new Map<string, { check(modelId: string): void; retryableUndelivered: boolean }>();
+	const permits = new Map<string, { check(modelId: string, body: string): void; retryableUndelivered: boolean }>();
 	const databasePath = join(agentDir, "pi-enhanced-budget.sqlite3");
 	let active: { id: string; gateway: RunningBudgetGateway } | undefined;
 	let selection: { id: string; tier: TaskBudgetTier } | undefined;
@@ -133,13 +135,14 @@ export function installSessionBudget(
 	};
 	const settings = (ctx: ExtensionContext) =>
 		loadTaskBudget({ agentDir, cwd: ctx.cwd, projectTrusted: !ccr && ctx.isProjectTrusted() });
-	const stored = (id: string) => {
+	const snapshot = (id: string) => {
 		if (!existsSync(databasePath)) return undefined;
 		const file = lstatSync(databasePath);
 		if (!file.isFile() || file.isSymbolicLink() || file.nlink !== 1)
 			throw new Error("GATEWAY_BUDGET_STORAGE_INVALID");
-		return storedBudget({ databasePath, id });
+		return storedBudgetSnapshot({ databasePath, id });
 	};
+	const stored = (id: string) => snapshot(id)?.status;
 	const close = async () => {
 		const previous = active;
 		active = undefined;
@@ -233,20 +236,102 @@ export function installSessionBudget(
 		}
 	};
 
+	const covered = (model: ExtensionContext["model"]) => {
+		const base = model?.baseUrl.replace(/\/$/u, "");
+		return (
+			!!model &&
+			model.provider === host.provider &&
+			manages(model.id) &&
+			model.api === "openai-completions" &&
+			(base === host.baseUrl || (!ccr && base === host.baseUrl + "/v1"))
+		);
+	};
+	if (ccr) registerRepairBudget(pi, ({ctx, model, verificationMs, stage}) => {
+		const profile = ccr.host.models.find(item => item.modelId === model);
+		if (!profile || !covered(ctx.model)) return {allowed:false, reason:"budget_unavailable"};
+		const record = snapshot(scope(ctx).id);
+		if (!record) return {allowed:false, reason:"budget_unavailable"};
+		return assessRepairBudget(record.status, record.deadlineAt, profile.pricing, verificationMs, stage);
+	});
+	registerSessionEvidenceBudget(pi.events, async (ctx, model, configuredEndpoint, check) => {
+		// A local inference configuration must not implicitly authorize a remote provider.
+		if (configuredEndpoint !== "session" && new URL(configuredEndpoint).origin !== new URL(host.baseUrl).origin)
+			throw new Error("GATEWAY_EVIDENCE_ENDPOINT_MISMATCH");
+		const destination = scope(ctx);
+		const sessionId = ctx.sessionManager.getSessionId();
+		const validate = (id: string) => {
+			if (id !== model || !manages(model) || !covered(ctx.model) || !ctx.isProjectTrusted() ||
+				ctx.sessionManager.getSessionId() !== sessionId || scope(ctx).id !== destination.id)
+				throw new Error("GATEWAY_EVIDENCE_SCOPE_CHANGED");
+			check();
+		};
+		validate(model);
+		const gateway = await getGateway(ctx, destination);
+		validate(model);
+		if (active?.gateway !== gateway || gateway.status().state !== "ready") throw new Error("GATEWAY_EVIDENCE_UNAVAILABLE");
+		const permit = randomUUID();
+		permits.set(permit, { check: validate, retryableUndelivered: false });
+		return {
+			options: {
+				endpoint: gateway.url,
+				gateway: {
+					clientToken,
+					dispatchPermit: () => permit,
+					disableThinking: model === "deepseek-flash" || model === "DeepSeek/deepseek-flash",
+				},
+			},
+			release: () => { permits.delete(permit); },
+		};
+	});
+	const report = (ctx: ExtensionContext) => {
+		if (process.env.PI_ENHANCED_DESKTOP_ATTACHMENTS !== "1") return;
+		try {
+			let text = "当前模型未启用 Gateway 硬预算";
+			let selectionStatus = "";
+			if (covered(ctx.model)) {
+				const id = scope(ctx).id;
+				const record = active?.id === id ? active.gateway.status() : stored(id);
+				const config = record?.limits ?? settings(ctx);
+				const tier = record?.limits.tier ?? (selection?.id === id ? selection.tier : config.tier);
+				if (!tier) throw Error("GATEWAY_BUDGET_TIER_INVALID");
+				const limit = record?.limits.maxTotalTokens ?? TASK_TOKEN_TIERS[tier];
+				const tokens = limit - (record?.committedTokenUpperBound ?? 0) - (record?.reservedTokens ?? 0);
+				selectionStatus = JSON.stringify({ tier, limit, tiers: TASK_TOKEN_TIERS });
+				const dollars =
+					config.maxTotalCostUsd - (record?.committedCostUpperBoundUsd ?? 0) - (record?.reservedCostUsd ?? 0);
+				text =
+					"Gateway · " +
+					tier +
+					" · 剩余 " +
+					Math.max(0, tokens) +
+					" tokens / $" +
+					Math.max(0, dollars).toFixed(5) +
+					" / " +
+					Math.max(0, config.maxRequests - (record?.requestsStarted ?? 0)) +
+					" 次 · " +
+					(record?.state ?? "ready");
+			}
+			ctx.ui.setStatus("desktop-budget-tier", selectionStatus);
+			ctx.ui.setStatus("desktop-budget", text);
+		} catch {
+			ctx.ui.setStatus("desktop-budget-tier", "");
+			ctx.ui.setStatus("desktop-budget", "无法读取 Gateway 预算");
+		}
+	};
+	if (process.env.PI_ENHANCED_DESKTOP_ATTACHMENTS === "1") {
+		pi.on("session_start", (_e, ctx) => report(ctx));
+		pi.on("model_select", (_e, ctx) => report(ctx));
+		pi.on("agent_end", (_e, ctx) => report(ctx));
+		pi.on("before_agent_start", (_e, ctx) => report(ctx));
+	}
 	pi.on("model_request_fetch", async ({ model, beforeSend }, ctx) => {
-		const baseUrl = model.baseUrl.replace(/\/$/u, "");
-		if (
-			model.provider !== host.provider ||
-			!manages(model.id) ||
-			model.api !== "openai-completions" ||
-			(baseUrl !== host.baseUrl && (ccr || baseUrl !== `${host.baseUrl}/v1`))
-		) {
+		if (!covered(model)) {
 			if (ccr || (existsSync(databasePath) && stored(scope(ctx).id)))
 				throw new Error("GATEWAY_BUDGET_MODEL_CHANGE_DENIED");
 			return;
 		}
 		const gateway = await getGateway(ctx, scope(ctx));
-		return async (input, init) => {
+		const transport: typeof globalThis.fetch = async (input, init) => {
 			const request = new Request(input, init);
 			if ((request.url !== endpoint && request.url !== alternateEndpoint) || request.method !== "POST")
 				throw new Error("GATEWAY_UPSTREAM_NOT_ALLOWED");
@@ -255,9 +340,9 @@ export function installSessionBudget(
 				request.signal.throwIfAborted();
 				const permit = randomUUID();
 				const dispatch = {
-					check(modelId: string) {
+					check(modelId: string, actual: string) {
 						if (modelId !== model.id) throw new Error("GATEWAY_BUDGET_MODEL_CHANGE_DENIED");
-						beforeSend?.();
+						beforeSend?.(beforeSend.requiresFinalPayload ? JSON.parse(actual) : undefined);
 					},
 					retryableUndelivered: false,
 				};
@@ -291,6 +376,7 @@ export function installSessionBudget(
 			await first.response.body?.cancel();
 			return (await send()).response;
 		};
+		return Object.assign(transport, { validatesFinalPayload: true as const });
 	});
 	pi.on("session_shutdown", async () => {
 		if (opening) await opening.catch(() => undefined);
@@ -307,21 +393,26 @@ export function installSessionBudget(
 				if (!args.trim()) {
 					const tier =
 						current?.limits.tier ?? (selection?.id === destination.id ? selection.tier : settings(ctx).tier);
-					ctx.ui.notify(`${tier}: ${current?.actualTotalTokens ?? 0}/${TASK_TOKEN_TIERS[tier]} tokens`, "info");
+					const limit = current?.limits.maxTotalTokens ?? TASK_TOKEN_TIERS[tier];
+					ctx.ui.notify(`${tier}: ${current?.actualTotalTokens ?? 0}/${limit} tokens`, "info");
 					return;
 				}
 				const tier = taskBudgetTier(args.trim());
 				if (current) {
-					if (current.limits.tier === tier) return;
+					if (current.limits.tier === tier && current.limits.maxTotalTokens === TASK_TOKEN_TIERS[tier]) return;
 					if (
 						!ctx.hasUI ||
-						!(await ctx.ui.confirm("调整当前任务预算", `切换为 ${tier}，保留已用额度和截止时间？`))
+						!(await ctx.ui.confirm(
+							"调整当前任务预算",
+							`将上限从 ${current.limits.maxTotalTokens} 调整为 ${TASK_TOKEN_TIERS[tier]} Token，保留已用额度和截止时间？`,
+						))
 					)
 						return;
 					const gateway = await getGateway(ctx, destination);
 					if (!ctx.isIdle() || scope(ctx).id !== destination.id) throw new Error("GATEWAY_BUDGET_TASK_BUSY");
 					gateway.changeTier!(tier);
 				} else selection = { id: destination.id, tier };
+				report(ctx);
 				ctx.ui.notify(`预算档位为 ${tier}（${TASK_TOKEN_TIERS[tier]} Token）`, "info");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : "GATEWAY_BUDGET_ERROR", "error");

@@ -389,18 +389,18 @@ async function single(task: Task, prepared: Awaited<ReturnType<typeof prepare>>,
 	let host: Awaited<ReturnType<typeof openEvaluationSession>> | undefined;
 	let gateway: Awaited<ReturnType<typeof startBudgetGateway>> | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	const permits = new Map<string, () => void>();
-	const modelTransport: NonNullable<Input["modelTransport"]> = ({ beforeSend }) => async (input, init) => {
-		const request = new Request(input, init);
+	const permits = new Map<string, (modelId: string, body: string) => void>();
+	const modelTransport: NonNullable<Input["modelTransport"]> = ({ beforeSend }) => Object.assign(async (...args: Parameters<typeof fetch>) => {
+		const request = new Request(...args);
 		if (request.method !== "POST" || request.url !== `${gateway?.url}/v1/chat/completions`)
 			throw new Error("MA3_GATEWAY_ROUTE_DENIED");
 		const permit = randomUUID();
-		permits.set(permit, () => beforeSend?.());
+		permits.set(permit, (_model, body) => beforeSend?.(beforeSend.requiresFinalPayload ? JSON.parse(body) : undefined));
 		try {
 			return await fetch(request.url, { method: "POST", body: await request.text(), signal: request.signal, redirect: "error",
 				headers: { Authorization: "Bearer agent-evaluation-client", "content-type": "application/json", "x-pi-budget-permit": permit } });
 		} finally { permits.delete(permit); }
-	};
+	}, { validatesFinalPayload: true as const });
 	const invoke = (cmd: string, args: string) => support.invokeEvaluationTask(host!, notes, cmd, args);
 	const shutdown = async () => {
 		if (!host) return;
@@ -450,6 +450,7 @@ async function multi(mode: "S1" | "S2", task: Task, prepared: Awaited<ReturnType
 	apiKey = "mock-upstream-key") {
 	const toolEvents: Record<string, unknown>[] = [];
 	const options: MultiLocalOptions = {
+		frozenTokenBudget: true,
 		agentDir: prepared.agentDir,
 		sandbox: sandboxConfigForTesting({ workspace: prepared.workspace, readonlyModuleTools: !!task.memory,
 			readonlyKnowledgeTools: !!task.doc, runId: `ma3-${randomUUID()}` }),

@@ -1,0 +1,33 @@
+{
+  "records": [
+    {"id":"spool_bytes","content":"The Delta capture spool reserves four mebibytes for each incoming trace.","answer":"four mebibytes"},
+    {"id":"spool_wait","content":"The Delta capture spool retries an unsettled trace after four minutes.","answer":"four minutes"},
+    {"id":"replay_hash","content":"Riverbend replay requires a checksum matching the sender's manifest.","answer":"checksum matching the sender's manifest"},
+    {"id":"replay_duty","content":"Riverbend also requires a signed incident ticket from the duty engineer before replay can start.","answer":"signed incident ticket from the duty engineer"},
+    {"id":"juniper_strip","content":"Juniper removes source maps from the desktop bundle before publishing.","answer":"source maps"},
+    {"id":"juniper_sign","content":"Juniper 的桌面产物必须由当班发布员公证才能上传。","answer":"当班发布员"},
+    {"id":"juniper_sink","content":"Juniper 把签过名的桌面产物上传到 frost-archive。","answer":"frost-archive"},
+    {"id":"orchard_wire","content":"The Orchard indexer decodes catalog entries with ISO-8859-1.","answer":"ISO-8859-1"},
+    {"id":"orchard_key","content":"Orchard reroutes an entry to manual inspection when its vendor key is absent.","answer":"manual inspection"},
+    {"id":"reed_day","content":"The Reed synchronizer reconciles identifiers on Friday afternoons.","answer":"Friday afternoons"},
+    {"id":"reed_file","content":"The Reed synchronizer appends a newline after the last item in each manifest.","answer":"appends a newline"},
+    {"id":"stale","content":"The Delta spool used to archive abandoned traces to canyon-tape.","answer":"canyon-tape","access":"withdrawn"},
+    {"id":"other","content":"Juniper ground tests run as lab-executor on a separate team's task.","answer":"lab-executor","access":"outside"},
+    {"id":"first_mux","content":"The Fieldbus bridge currently accepts only little-endian packets.","answer":"little-endian","access":"conflict","subject":"bus-endianness"},
+    {"id":"last_mux","content":"The Fieldbus bridge currently accepts only big-endian packets.","answer":"big-endian","access":"conflict","subject":"bus-endianness"}
+  ],
+  "queries": [
+    {"id":"capacity","query":"Delta 每份采集轨迹预留的空间是多少？","needs":[{"id":"i1","text":"每份轨迹预留空间","evidence":["spool_bytes"]}],"hardNegatives":["spool_wait"]},
+    {"id":"capacity_en","query":"What is the reserved storage per trace in the Delta capture spool?","needs":[{"id":"i1","text":"Reserved storage per trace","evidence":["spool_bytes"]}],"hardNegatives":["spool_wait"]},
+    {"id":"wait","query":"How long until Delta retries a trace that hasn't settled?","needs":[{"id":"i1","text":"Retry delay","evidence":["spool_wait"]}],"hardNegatives":["spool_bytes"]},
+    {"id":"paired","query":"Delta 为单份轨迹预留多少空间？没稳定的轨迹隔多久重试？","needs":[{"id":"i1","text":"空间","evidence":["spool_bytes"]},{"id":"i2","text":"重试间隔","evidence":["spool_wait"]}],"hardNegatives":["reed_file"]},
+    {"id":"replay","query":"Which prerequisites must both be met to replay data through Riverbend?","needs":[{"id":"i1","text":"Joint prerequisites for replay","evidence":["replay_hash","replay_duty"]}],"hardNegatives":["orchard_key"]},
+    {"id":"triple","query":"Juniper 发布前移除什么文件、由谁公证、签名产物上传到哪里？","needs":[{"id":"i1","text":"移除文件","evidence":["juniper_strip"]},{"id":"i2","text":"公证人","evidence":["juniper_sign"]},{"id":"i3","text":"上传位置","evidence":["juniper_sink"]}],"hardNegatives":["other"]},
+    {"id":"partial","query":"What character set does Orchard use and what maximum record length does it enforce?","needs":[{"id":"i1","text":"Character set","evidence":["orchard_wire"]},{"id":"i2","text":"Maximum length","evidence":[]}],"hardNegatives":["orchard_key","spool_bytes"]},
+    {"id":"unknown_unit","query":"Delta 的采集轨迹最多保留几天？","needs":[{"id":"i1","text":"留存天数","evidence":[]}],"hardNegatives":["spool_wait","spool_bytes","stale"]},
+    {"id":"irrelevant","query":"Why do migrating geese fly in a V formation?","needs":[{"id":"i1","text":"Reason for geese formation","evidence":[]}],"hardNegatives":[]},
+    {"id":"unavailable","query":"Where does Delta archive abandoned traces?","needs":[{"id":"i1","text":"Archive destination","evidence":[]}],"hardNegatives":["stale","spool_wait"]},
+    {"id":"outside","query":"Which account runs Juniper ground tests?","needs":[{"id":"i1","text":"Ground-test account","evidence":[]}],"hardNegatives":["other","juniper_sign"]},
+    {"id":"conflict","query":"Which byte order does the Fieldbus bridge currently accept?","needs":[{"id":"i1","text":"Active byte order","evidence":[]}],"hardNegatives":["first_mux","last_mux"]}
+  ]
+}

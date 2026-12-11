@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseEnv, promisify } from "node:util";
 import { getModel } from "@earendil-works/pi-ai/compat";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, ModelRequestFetchEvent } from "@earendil-works/pi-coding-agent";
 import {
 	createAgentSession,
 	DefaultResourceLoader,
@@ -759,7 +759,7 @@ type EvaluationSessionOptions = {
 	verifyReadOnly?: () => boolean;
 	continuations?: ContinuationCheck[];
 	onEvent?: SessionListener;
-	modelTransport?: (event: { beforeSend?: () => void }) => typeof fetch;
+	modelTransport?: (event: ModelRequestFetchEvent) => typeof fetch;
 };
 
 export async function openEvaluationSession({

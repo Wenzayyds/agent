@@ -53,7 +53,8 @@ export function isSourcedCustom(message: AgentMessage): message is Extract<Agent
 type ToolResult = Extract<AgentMessage, { role: "toolResult" }>;
 type Assistant = Extract<AgentMessage, { role: "assistant" }>;
 
-const resultKey = (message: ToolResult) => JSON.stringify([message.toolName, message.toolCallId, message.timestamp]);
+export const resultKey = (message: ToolResult) =>
+	JSON.stringify([message.toolName, message.toolCallId, message.timestamp]);
 
 export function legacySourceBoundary(ctx: Pick<ExtensionContext, "sessionManager">): number {
 	if (!ctx.sessionManager.getSessionFile()) return Infinity;
@@ -75,6 +76,21 @@ export function legacySourceBoundary(ctx: Pick<ExtensionContext, "sessionManager
 	return boundary;
 }
 
+export function memorySourceTimestamp(message: AgentMessage): number {
+	if (
+		(message.role === "toolResult" &&
+			((isSourcedTool(message) && !message.isError && memoryReferences(message.details)?.length !== 0) ||
+				message.nestedCalls?.calls.some(({ name }) => name === MEMORY_SEARCH_TOOL || name === CONTEXT_RESTORE))) ||
+		isSourcedCustom(message)
+	)
+		return message.timestamp;
+	if (message.role === "assistant") {
+		const proof = message.requestProvenance?.[POLICY];
+		if (Array.isArray(proof) && proof.length) return message.timestamp;
+	}
+	return Infinity;
+}
+
 export function inspectSourceHistory(
 	ctx: Pick<ExtensionContext, "sessionManager">,
 	incoming: readonly AgentMessage[] = [],
@@ -84,21 +100,9 @@ export function inspectSourceHistory(
 	const entryById = new Map(entries.map((entry) => [entry.id, entry]));
 	const resultCalls = new Map<string, Assistant | null>();
 	let affectedAt = legacyAt;
-	function inspect(message: AgentMessage) {
-		if (
-			(message.role === "toolResult" &&
-				((isSourcedTool(message) && !message.isError && memoryReferences(message.details)?.length !== 0) ||
-					message.nestedCalls?.calls.some(
-						({ name }) => name === MEMORY_SEARCH_TOOL || name === CONTEXT_RESTORE,
-					))) ||
-			isSourcedCustom(message)
-		)
-			affectedAt = Math.min(affectedAt, message.timestamp);
-		if (message.role === "assistant") {
-			const proof = message.requestProvenance?.[POLICY];
-			if (Array.isArray(proof) && proof.length) affectedAt = Math.min(affectedAt, message.timestamp);
-		}
-	}
+	const inspect = (message: AgentMessage) => {
+		affectedAt = Math.min(affectedAt, memorySourceTimestamp(message));
+	};
 	for (const entry of entries) {
 		if (entry.type === "message") {
 			inspect(entry.message);
@@ -180,14 +184,20 @@ export function independentWorkspaceRead(message: ToolResult, call: Assistant | 
 
 export function independentMemoryResults(ctx: Pick<ExtensionContext, "sessionManager">) {
 	const { callFor, affectedAt, edited } = inspectSourceHistory(ctx, [], rememberedLegacyBoundary(ctx));
-	return (message: ToolResult) => {
-		if (isSourcedTool(message) || edited.has(`toolResult:${message.timestamp}`)) return false;
-		if (message.nestedCalls?.calls.some(({ name }) => name === MEMORY_SEARCH_TOOL || name === CONTEXT_RESTORE))
-			return false;
-		const call = callFor(message);
-		if (call === null) return false;
-		if (independentWorkspaceRead(message, call)) return true;
-		const proof = call?.requestProvenance?.[POLICY];
-		return Array.isArray(proof) ? proof.length === 0 : (call?.timestamp ?? message.timestamp) < affectedAt;
-	};
+	return (message: ToolResult) =>
+		independentMemoryResult(message, callFor(message), affectedAt, edited.has(`toolResult:${message.timestamp}`));
+}
+
+export function independentMemoryResult(
+	message: ToolResult,
+	call: Assistant | null | undefined,
+	affectedAt: number,
+	edited: boolean,
+) {
+	if (isSourcedTool(message) || edited || call === null) return false;
+	if (message.nestedCalls?.calls.some(({ name }) => name === MEMORY_SEARCH_TOOL || name === CONTEXT_RESTORE))
+		return false;
+	if (independentWorkspaceRead(message, call)) return true;
+	const proof = call?.requestProvenance?.[POLICY];
+	return Array.isArray(proof) ? proof.length === 0 : (call?.timestamp ?? message.timestamp) < affectedAt;
 }

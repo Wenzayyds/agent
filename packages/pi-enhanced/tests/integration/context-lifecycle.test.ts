@@ -1,20 +1,24 @@
-import { fauxAssistantMessage, fauxToolCall, Type } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { convertToLlm, SessionManager } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { convertToLlm, createReadTool, SessionManager } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHarness, createTestUiContext, type Harness } from "../../../coding-agent/test/suite/harness.ts";
 import { createContextExtension } from "../../src/context/extension.ts";
-import { CONTEXT_RESTORE } from "../../src/context/offload.ts";
+import { independentMemoryResults } from "../../src/context/source-history.ts";
+import { CONTEXT_ORIGIN, CONTEXT_RESTORE, contextOrigin, contextReferences, restoreContextPage } from "../../src/context/offload.ts";
 import { hasValidToolPairing } from "../../src/context/tool-output.ts";
 import type { ContextMessage } from "../../src/context/contracts.ts";
 import { createMemoryExtension } from "../../src/memory/extension.ts";
 import { MemoryService, openMemoryService } from "../../src/memory/service.ts";
 import { ENHANCED_CONFIG_FILE } from "../../src/shared/config.ts";
 import { createTaskManagerExtension } from "../../src/task-manager/extension.ts";
+import { registerScopedTaskReaderBroker } from "../../src/task-manager/reader.ts";
+import type { ScopedTaskSummary } from "../../src/task-manager/contracts.ts";
+import { createProjectScope } from "../../src/memory/project-scope.ts";
 
 const harnesses: Harness[] = [];
 const tempDirs: string[] = [];
@@ -72,17 +76,117 @@ afterEach(async () => {
 });
 
 describe("P3 Context Extension lifecycle", () => {
+	it("restores only the indexed target and advances on ordinary appends without enumerating history", async () => {
+		const project = tempDir();
+		const manager = SessionManager.create(project, tempDir());
+		const harness = await createHarness({ cwd: project, sessionManager: manager });
+		harnesses.push(harness);
+		harness.settingsManager.setProjectTrusted(true);
+		const ctx = harness.session.extensionRunner.createContext();
+		const add = (callId: string, text: string) => {
+			const message = result(callId, text);
+			if (message.role !== "toolResult") throw new Error("fixture");
+			manager.appendCustomEntry(CONTEXT_ORIGIN, contextOrigin(message.content, 1, "task", callId, "read"));
+			return manager.appendMessage(message);
+		};
+		const id = add("first", "first body");
+		const [ref] = contextReferences(ctx, "task");
+		expect(restoreContextPage(ctx, "task", ref).text).toBe("first body");
+		const entries = vi.spyOn(manager, "getEntries");
+		const branch = vi.spyOn(manager, "getBranch");
+		add("second", "second body");
+		expect(restoreContextPage(ctx, "task", ref).text).toBe("first body");
+		expect(entries).not.toHaveBeenCalled();
+		expect(branch).not.toHaveBeenCalled();
+		const entry = manager.getEntry(id);
+		if (entry?.type !== "message" || entry.message.role !== "toolResult") throw new Error("fixture");
+		entry.message.content = [{ type: "text", text: "changed" }];
+		expect(() => restoreContextPage(ctx, "task", ref)).toThrow("unavailable");
+	});
+	it("lets an incomplete later origin supersede an earlier origin with the same call ID", async () => {
+		const project = tempDir();
+		const manager = SessionManager.create(project, tempDir());
+		const harness = await createHarness({ cwd: project, sessionManager: manager });
+		harnesses.push(harness);
+		harness.settingsManager.setProjectTrusted(true);
+		const message = result("shared", "sensitive body");
+		if (message.role !== "toolResult") throw new Error("fixture");
+		manager.appendCustomEntry(CONTEXT_ORIGIN, contextOrigin(message.content, 1, "task", "shared", "read"));
+		manager.appendCustomEntry(CONTEXT_ORIGIN, { toolCallId: "shared" });
+		manager.appendMessage(message);
+		expect(contextReferences(harness.session.extensionRunner.createContext(), "task")).toEqual([]);
+	});
+	it("rejects a hot reference if the target entry no longer has its indexed parent", async () => {
+		const project = tempDir();
+		const manager = SessionManager.create(project, tempDir());
+		const harness = await createHarness({ cwd: project, sessionManager: manager });
+		harnesses.push(harness);
+		harness.settingsManager.setProjectTrusted(true);
+		const ctx = harness.session.extensionRunner.createContext();
+		const message = result("call", "private body");
+		if (message.role !== "toolResult") throw new Error("fixture");
+		manager.appendCustomEntry(CONTEXT_ORIGIN, contextOrigin(message.content, 1, "task", "call", "read"));
+		const id = manager.appendMessage(message);
+		const [reference] = contextReferences(ctx, "task");
+		const entry = manager.getEntry(id);
+		if (!entry) throw new Error("fixture");
+		entry.parentId = id;
+		expect(() => restoreContextPage(ctx, "task", reference)).toThrow("unavailable");
+	});
+	it("keeps required raw output while a task verifies and rejects it after completion or rebinding", async () => {
+		const agentDir = tempDir();
+		const project = tempDir();
+		const scope = createProjectScope({ cwd: project, agentDir });
+		const manager = SessionManager.inMemory(project);
+		const sessionId = manager.getSessionId();
+		const verifying: ScopedTaskSummary = {
+			taskId: "task-verifying", sessionId, projectId: scope.projectId, branchLeafId: null, goal: "verify",
+			status: "verifying", revision: 1, planRevision: 1, observedAt: 0, reconciliationCount: 0, steps: [],
+		};
+		let task = verifying;
+		writeConfig(agentDir, { context: { ...selectConfig(false),
+			toolOutput: { enabled: true, offload: true, maximumTextCharacters: 500 } } });
+		const harness = await createHarness({ cwd: project, sessionManager: manager, extensionFactories: [
+			(pi) => { registerScopedTaskReaderBroker(pi.events, { scope, sessionId, reader: {
+				getActive: async () => task, get: async () => task, getActiveNow: () => task,
+			} }); },
+			createContextExtension({ agentDir }),
+		] });
+		harnesses.push(harness);
+		harness.settingsManager.setProjectTrusted(true);
+		await harness.session.bindExtensions({ mode: "print", uiContext: createTestUiContext() });
+		const runner = harness.session.extensionRunner;
+		const text = "Required verification output ".repeat(90);
+		const projected = await runner.emitContext([user("verify", 1), assistantWithCall("current"), result("current", text)]);
+		const policy = runner.applyModelRequestPolicy("dispatch", projected);
+		expect(policy.checkPayload).toBeTypeOf("function");
+		let sends = 0;
+		const send = () => {
+			policy.beforeSend!();
+			policy.checkPayload!({ messages: [
+				{ role: "assistant", tool_calls: [{ id: "current", type: "function", function: {name: "read", arguments: "{}"} }] },
+				{ role: "tool", tool_call_id: "current", content: text },
+			] }, "openai-completions");
+			sends++;
+		};
+		send();
+		task = { ...verifying, status: "needs_reconciliation" };
+		send();
+		task = { ...verifying, status: "completed" };
+		expect(send).toThrow("changed before dispatch");
+		task = { ...verifying, taskId: "different" };
+		expect(send).toThrow("changed before dispatch");
+		expect(sends).toBe(2);
+	});
 	it.each([
 		{ mode: "disabled", trusted: true },
 		{ mode: "observe", trusted: true },
 		{ mode: "select", trusted: false },
 	])("keeps the native request unchanged for $mode with trusted=$trusted", async ({ mode, trusted }) => {
 		const agentDir = join(tempDir(), "agent");
-		if (mode !== "disabled") {
-			writeConfig(agentDir, {
-				context: mode === "observe" ? { ...selectConfig(true), mode: "observe" } : selectConfig(true),
-			});
-		}
+		writeConfig(agentDir, {
+			context: mode === "disabled" ? { enabled: false } : { ...selectConfig(true), mode },
+		});
 		const harness = await createHarness({ extensionFactories: [createContextExtension({ agentDir })] });
 		harnesses.push(harness);
 		harness.settingsManager.setProjectTrusted(trusted);
@@ -190,6 +294,18 @@ describe("P3 Context Extension lifecycle", () => {
 });
 
 describe("P3 verified Memory integration", () => {
+	it("keeps custom reads that followed memory injection subject to their source", () => {
+		const manager = SessionManager.inMemory();
+		const toolName = "read_fixture";
+		const call = fauxAssistantMessage([fauxToolCall(toolName, {}, { id: "fixture-call" })]);
+		manager.appendMessage({ ...call, requestProvenance: { memoryContext: [{ kind: "memory" }] } });
+		const output = { role: "toolResult", toolName, toolCallId: "fixture-call",
+			content: [{ type: "text", text: "x".repeat(3067) }], isError: false, timestamp: Date.now() } as const;
+		const message = { ...output, content: [...output.content] };
+		manager.appendMessage(message);
+		expect(independentMemoryResults({ sessionManager: manager })(message)).toBe(false);
+	});
+
 	it("restores a bounded page after reopening the task and continues through verified memory", async () => {
 		const project = tempDir();
 		const agentDir = join(tempDir(), "agent");
@@ -202,30 +318,23 @@ describe("P3 verified Memory integration", () => {
 		});
 		const source = "head-evidence" + "x".repeat(987) + "middle-evidence" + "y".repeat(900) + "\nAssertionError: unexpected key casing\n" + "y".repeat(1_100) + "tail-evidence";
 		writeFileSync(join(project, "fixture.txt"), source);
-		let reads = 0;
+		const read = createReadTool(project);
+		const execute = vi.spyOn(read, "execute");
 		let memory: MemoryService | undefined;
 		const notifications: string[] = [];
 		const open = async (sessionManager: SessionManager) => {
 			const harness = await createHarness({
 				sessionManager,
 				provider: "context-task-recovery-stub",
+				cwd: project,
+				tools: [read],
 				extensionFactories: [
 					createTaskManagerExtension({ agentDir }),
 					createMemoryExtension({ agentDir, openBackend: async (scope) => (memory = await openMemoryService(scope)) }),
 					createContextExtension({ agentDir }),
-					(pi) => pi.registerTool({
-						name: "read_fixture", label: "Read fixture", description: "Read the fixed test fixture",
-						parameters: Type.Object({}),
-						async execute() {
-							reads += 1;
-							return { content: [{ type: "text", text: readFileSync(join(project, "fixture.txt"), "utf8") }], details: {} };
-						},
-					}),
 				],
 			});
 			harnesses.push(harness);
-			(harness.session as unknown as { _cwd: string })._cwd = project;
-			(harness.session.extensionRunner as unknown as { cwd: string }).cwd = project;
 			harness.settingsManager.setProjectTrusted(true);
 			const ui = createTestUiContext({ confirm: async () => true, notify: (message) => notifications.push(message) });
 			await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
@@ -259,7 +368,7 @@ describe("P3 verified Memory integration", () => {
 		await memory!.confirmByUser(candidate.id, candidate.revision, first.ctx);
 		let reference: string | undefined;
 		first.harness.setResponses([
-			fauxAssistantMessage([fauxToolCall("read_fixture", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("read", {path: "fixture.txt"})], { stopReason: "toolUse" }),
 			(context) => {
 				const projected = context.messages.find((message) => message.role === "toolResult");
 				const serialized = JSON.stringify(projected);
@@ -272,7 +381,7 @@ describe("P3 verified Memory integration", () => {
 				return fauxAssistantMessage("Inspection finished");
 			},
 		]);
-		await first.harness.session.prompt("Inspect the file. Preserve the original fixture.");
+		await first.harness.session.prompt("retained marker documents the fixture version");
 		expect(first.harness.getPendingResponseCount()).toBe(0);
 		expect(reference).toBeDefined();
 		const sessionFile = first.harness.sessionManager.getSessionFile()!;
@@ -313,7 +422,7 @@ describe("P3 verified Memory integration", () => {
 		await second.harness.session.prompt("retained marker");
 		expect(second.harness.session.messages.findLast((message) => message.role === "assistant")).toMatchObject({ stopReason: "stop" });
 		expect(sawRestoredPage).toBe(true);
-		expect(reads).toBe(1);
+		expect(execute).toHaveBeenCalledTimes(1);
 		const continued = JSON.parse(await second.invoke("enhanced-task-checkpoint", taskId));
 		expect(continued.observation.sessionUsage.responses).toBe(checkpoint.observation.sessionUsage.responses + 2);
 		await second.invoke("enhanced-task-evidence", `${taskId} verify validate`);

@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import { join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import {
 	AgentCard,
@@ -22,10 +23,13 @@ import {
 } from "@a2a-js/sdk/server";
 import { removeRunContainers } from "../../benchmarks/real-agent/runner-cleanup.ts";
 import { createProjectScope } from "../memory/project-scope.ts";
+import { isMultiAgentPytestPolicy } from "../multi-local/test-source.ts";
+import { loadSuiteCheckpoint } from "../multi-local/suite-checkpoint.ts";
+import { verifyFrozenSuite } from "../multi-local/frozen-suite.ts";
 import { type DelegationState, digest } from "../multi-local/protocol.ts";
 import { createTestExecution, pytestPassed, samePytestSnapshot } from "../multi-local/test-execution.ts";
 import { assertSandboxWorkspaceIdentity, type SandboxConfig } from "../sandbox/config.ts";
-import { isPytestConfig, type PytestConfig } from "../sandbox/pytest.ts";
+import { pytestFileVersions, isPytestConfig, type PytestConfig } from "../sandbox/pytest.ts";
 import { createTaskPytestEvidence } from "../sandbox/task-evidence.ts";
 import { createTaskStorageScope, TaskProvider } from "../task-manager/provider.ts";
 import {
@@ -34,6 +38,7 @@ import {
 	intentFromRequest,
 	maxBody,
 	parseIntent,
+	remoteSuiteArtifact,
 	type RemoteTestArtifact,
 	type RemoteTestIntent,
 	testIntent,
@@ -79,7 +84,7 @@ export async function startA2ATestServer(
 		port > 65535 ||
 		!sandbox.enabled ||
 		!sandbox.trusted ||
-		!isPytestConfig(pytest) ||
+		!isMultiAgentPytestPolicy(pytest) ||
 		pytest.candidateImport
 	)
 		throw new Error("MA2_SERVER_CONFIG_INVALID");
@@ -112,10 +117,29 @@ export async function startA2ATestServer(
 			step.validation.expectedSha256 !== intent.snapshot.testHash
 		)
 			return;
-		const state = provider.delegationEvents(intent.parentTaskId).at(-1)?.data as DelegationState | undefined;
-		const op = state?.operation;
+		const raw = provider.delegationEvents(intent.parentTaskId).at(-1)?.data as DelegationState | undefined;
+		if (!raw) return;
+		const state = loadSuiteCheckpoint(join(provider.scope.dataDir, "ma1", intent.parentTaskId), raw);
+		const preparation = state.preparation;
+		const suite = preparation?.suite;
+		if (suite?.suiteId !== intent.suiteId || (!suite && !pytest.tests.length)) return;
+		if (preparation) {
+			if (!suite || preparation.hostPolicy !== digest(pytest) || !isPytestConfig(suite.policy)) return;
+			// The server authorizes its own image, files and time ceiling. Only the parent's task-specific
+			// generated test may augment that file list.
+			const extras = suite.files.filter((file) => file.source === "generated").map((file) => file.path);
+			const generatedPath = "pi_task_" + intent.parentTaskId + "/test_generated_" + preparation.attempt + ".py";
+			if (
+				extras.length > 1 ||
+				extras.some((path) => path !== generatedPath) ||
+				digest(suite.policy) !==
+					digest({ ...pytest, files: [...pytest.files, ...extras], tests: [...extras, ...preparation.targets] }) ||
+				!verifyFrozenSuite(suite, intent.parentTaskId, pytestFileVersions(sandbox, suite.policy), suite.policy)
+			)
+				return;
+		}
+		const op = state.operation;
 		if (
-			!state ||
 			(state.phase !== "testing" && !(collecting && state.phase === "paused" && state.resumePhase === "testing")) ||
 			!op ||
 			op.agent.role !== "test" ||
@@ -132,6 +156,7 @@ export async function startA2ATestServer(
 						policyHash: state.policyHash,
 					},
 					state.target,
+					suite,
 				),
 			) !== digest(intent)
 		)
@@ -150,7 +175,8 @@ export async function startA2ATestServer(
 				)
 		)
 			return;
-		if (!samePytestSnapshot(evidence.source.current(intent.target), intent.snapshot)) return;
+		const source = suite ? createTaskPytestEvidence(sandbox, suite.policy, () => true) : evidence;
+		if (!samePytestSnapshot(source.source.current(intent.target), intent.snapshot)) return;
 		return state;
 	}
 
@@ -174,13 +200,22 @@ export async function startA2ATestServer(
 				let failure = "MA2_EXECUTION_UNCERTAIN";
 				try {
 					const startedAt = Date.now();
+					const preparation = accepted!.preparation;
+					const suite = preparation?.suite;
+					const remaining = preparation ? 90_000 - (preparation.spentMs ?? 0) : Infinity;
+					if (
+						remaining < 100 ||
+						(preparation && accepted!.iteration + (accepted!.cancelledTests ?? 0) + preparation.runs > 3)
+					)
+						throw new Error("MA6_TEST_LIMIT");
 					const signal = AbortSignal.any([
 						abort.signal,
-						AbortSignal.timeout(Math.max(0, intent.deadline - startedAt)),
+						AbortSignal.timeout(Math.min(remaining, Math.max(0, intent.deadline - startedAt))),
 					]);
 					const runner = createTestExecution(
 						{ ...sandbox, containerOwner: row.id, runId: `ma2-${row.id}` },
-						pytest,
+						suite?.policy ?? pytest,
+						suite ? { suite, taskId: intent.parentTaskId } : false,
 					);
 					await runner.run(
 						intent,
@@ -198,16 +233,17 @@ export async function startA2ATestServer(
 											cause:
 												report.failureKind === "assertion"
 													? ("implementation" as const)
-													: ("test-environment" as const),
+													: ("unknown" as const),
 											recommendation:
 												report.failureKind === "assertion"
 													? ("inspect-implementation" as const)
-													: ("check-fixture" as const),
+													: ("review-contract" as const),
 											file: null,
 										};
 							const artifact: RemoteTestArtifact = {
 								schemaVersion: 1,
 								remoteA2ATaskId: row.id,
+								...(suite && { suiteArtifact: remoteSuiteArtifact(suite) }),
 								intent,
 								startedAt,
 								endedAt: Date.now(),

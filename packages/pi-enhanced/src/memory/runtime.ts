@@ -1,6 +1,9 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { MemoryIntelligenceConfig } from "./config.ts";
+import type { MemoryEvidenceConfig, MemoryIntelligenceConfig } from "./config.ts";
 import type { MemoryRuntimeInfo, MemoryVisibility, ProjectScope, ScopedMemoryReader } from "./contracts.ts";
+import type { createEvidenceJudge } from "./evidence-judge.ts";
+import { EvidenceDecisionCache } from "./evidence-cache.ts";
+import type { EvidenceSelectionTrace } from "./evidence-selection.ts";
 import type { MemoryGovernanceConfig } from "./governance.ts";
 import { createProjectScope, type ProjectScopeOptions } from "./project-scope.ts";
 import { ScopedMemoryReaderAdapter } from "./reader.ts";
@@ -16,6 +19,10 @@ export interface ClosableMemoryBackend {
 export type OpenMemoryBackend = (scope: ProjectScope) => Promise<ClosableMemoryBackend>;
 
 export interface MemoryRuntime extends MemoryRuntimeInfo {
+	readonly evidenceCache?: EvidenceDecisionCache;
+	readonly evidenceSelection?: MemoryEvidenceConfig;
+	readonly evidenceJudgeFactory?: typeof createEvidenceJudge;
+	readonly onEvidenceTrace?: (trace: EvidenceSelectionTrace) => void;
 	readonly backend?: ClosableMemoryBackend;
 	readonly sessionRecall?: SessionRecallAdapter;
 	readonly reader?: ScopedMemoryReader;
@@ -26,6 +33,9 @@ export interface MemoryRuntime extends MemoryRuntimeInfo {
 }
 
 export interface StartMemoryRuntimeOptions extends Omit<ProjectScopeOptions, "platform" | "realpath"> {
+	evidenceSelection?: MemoryEvidenceConfig;
+	evidenceJudgeFactory?: typeof createEvidenceJudge;
+	onEvidenceTrace?: (trace: EvidenceSelectionTrace) => void;
 	enabled: boolean;
 	configurationErrors?: readonly string[];
 	resolveVisibility?: () => Promise<MemoryVisibility>;
@@ -79,6 +89,12 @@ export async function startMemoryRuntime(options: StartMemoryRuntimeOptions): Pr
 			...(reader ? { reader } : {}),
 			...(options.resolveVisibility ? { visibility: options.resolveVisibility } : {}),
 			...(intelligence ? { intelligence } : {}),
+			...(options.evidenceSelection && {
+				evidenceSelection: options.evidenceSelection,
+				evidenceCache: new EvidenceDecisionCache(),
+				evidenceJudgeFactory: options.evidenceJudgeFactory,
+				onEvidenceTrace: options.onEvidenceTrace,
+			}),
 			...(options.governanceConfig ? { governanceConfig: options.governanceConfig } : {}),
 			async close() {
 				if (closed) return;

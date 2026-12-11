@@ -19,6 +19,7 @@ export interface BudgetWireMessage {
 }
 
 type BudgetWorkflow = {
+	acceptsPayload?: (candidate: Record<string, unknown>) => boolean;
 	publicPassId?: string;
 	readOnly?: boolean;
 	verifyReadOnly?: boolean;
@@ -52,7 +53,7 @@ export function projectBudgetWorkflow(
 	}
 	const resultsSeen = new Set<string>();
 	let duplicates = 0;
-	const projected = [...messages];
+	let projected = [...messages];
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		const call = message.tool_call_id ? toolCalls.get(message.tool_call_id) : undefined;
@@ -67,6 +68,11 @@ export function projectBudgetWorkflow(
 		resultsSeen.add(key);
 	}
 	let selected: Record<string, unknown> = duplicates ? { ...body, messages: projected } : body;
+	if (duplicates && workflow?.acceptsPayload?.(selected) === false) {
+		selected = body;
+		projected = messages;
+		duplicates = 0;
+	}
 	let after = duplicates ? preview(selected) : full;
 	let mode: "full" | "test-only" | "text-closeout" | "continue-work" = "full";
 	const latest = messages.at(-1);
@@ -90,7 +96,7 @@ export function projectBudgetWorkflow(
 					tool_choice: { type: "function", function: { name: "run_tests" } },
 				};
 				const check = preview(candidate);
-				if (!check.denial) {
+				if (!check.denial && workflow?.acceptsPayload?.(candidate) !== false) {
 					selected = candidate;
 					after = check;
 					mode = "test-only";
@@ -113,7 +119,7 @@ export function projectBudgetWorkflow(
 				),
 			};
 			const check = preview(closeout);
-			if (!check.denial) {
+			if (!check.denial && workflow?.acceptsPayload?.(closeout) !== false) {
 				selected = closeout;
 				after = check;
 				mode = "text-closeout";
@@ -146,7 +152,7 @@ export function projectBudgetWorkflow(
 			{ ...workflow, verifyReadOnly: workflow.verifyReadOnly || verifyReadOnly },
 			successfulEditId,
 		);
-		if (compact) {
+		if (compact && workflow.acceptsPayload?.(compact.body) !== false) {
 			selected = compact.body;
 			after = compact.check;
 			mode = compact.mode;
@@ -371,7 +377,7 @@ export function registerAgentBudgetWorkflow(
 		editId = event.toolName === "edit" && !event.isError ? event.toolCallId : undefined;
 		publicPassId = event.toolName === "run_tests" && !event.isError ? event.toolCallId : undefined;
 	});
-	pi.on("before_provider_request", ({ payload }, ctx) => {
+	pi.on("before_provider_request", ({ payload, acceptsPayload }, ctx) => {
 		mode = "full";
 		validationFloor = undefined;
 		if (
@@ -402,6 +408,7 @@ export function registerAgentBudgetWorkflow(
 			workflow.preview,
 			editId,
 			{
+				acceptsPayload,
 				publicPassId,
 				runtimeProjection: deduplicateReads(),
 				readOnly: workflow.readOnly,

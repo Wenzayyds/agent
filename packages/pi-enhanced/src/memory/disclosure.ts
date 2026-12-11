@@ -18,6 +18,7 @@ export interface MemoryReference {
 	sessionId: string | null;
 	taskBranchId: string | null;
 	contentRevision: number;
+	recordRevision?: number;
 	contentHash: string;
 	evidenceHash: string;
 }
@@ -51,7 +52,11 @@ function evidenceHash(record: MemoryRecord): string {
 	);
 }
 
-export function memoryReference(record: MemoryRecord, visibility: MemoryVisibility): MemoryReference {
+export function memoryReference(
+	record: MemoryRecord,
+	visibility: MemoryVisibility,
+	exactRevision = false,
+): MemoryReference {
 	const scope = recordScope(record);
 	if (!scope) throw new Error("Memory source has no scope");
 	const taskBound = scope.kind === "task" || Boolean(record.data?.taskId && scope.kind === "session");
@@ -64,6 +69,7 @@ export function memoryReference(record: MemoryRecord, visibility: MemoryVisibili
 		sessionId: scope.kind === "project" ? null : (visibility.sessionId ?? null),
 		taskBranchId: taskBound ? (visibility.taskBranchId ?? null) : null,
 		contentRevision: record.contentRevision,
+		...(exactRevision && { recordRevision: record.revision }),
 		contentHash: record.contentHash,
 		evidenceHash: evidenceHash(record),
 	};
@@ -80,6 +86,7 @@ export function parseMemoryReference(raw: unknown): MemoryReference | undefined 
 		sessionId,
 		taskBranchId,
 		contentRevision,
+		recordRevision,
 		contentHash,
 		evidenceHash: evidence,
 	} = value;
@@ -96,6 +103,8 @@ export function parseMemoryReference(raw: unknown): MemoryReference | undefined 
 		typeof contentRevision !== "number" ||
 		!Number.isSafeInteger(contentRevision) ||
 		contentRevision < 1 ||
+		(recordRevision !== undefined &&
+			(typeof recordRevision !== "number" || !Number.isSafeInteger(recordRevision) || recordRevision < 1)) ||
 		typeof contentHash !== "string" ||
 		!/^[a-f0-9]{64}$/u.test(contentHash) ||
 		typeof evidence !== "string" ||
@@ -111,22 +120,37 @@ export function parseMemoryReference(raw: unknown): MemoryReference | undefined 
 		sessionId: typeof sessionId === "string" ? sessionId : null,
 		taskBranchId,
 		contentRevision,
+		...(typeof recordRevision === "number" && { recordRevision }),
 		contentHash,
 		evidenceHash: evidence,
 	};
 }
 
 export function memoryReferences(details: unknown): MemoryReference[] | undefined {
-	const raw = object(details)?.memoryReferences;
+	const data = object(details);
+	const raw = data?.memoryReferences;
 	if (!Array.isArray(raw) || raw.length > 50) return;
 	const references = raw.map(parseMemoryReference);
-	return references.every((value) => value !== undefined) ? references : undefined;
+	if (!references.every((value) => value !== undefined)) return;
+	const retrieval = object(data?.retrieval);
+	if (
+		retrieval &&
+		Object.hasOwn(retrieval, "evidenceView") &&
+		references.some((ref) => ref.recordRevision === undefined)
+	)
+		return;
+	return references;
 }
 
-export function memorySourceDetails(records: readonly MemoryRecord[], visibility: MemoryVisibility, text: string) {
+export function memorySourceDetails(
+	records: readonly MemoryRecord[],
+	visibility: MemoryVisibility,
+	text: string,
+	exactRevision = false,
+) {
 	return {
 		modelRequestPolicy: "memoryContext",
-		memoryReferences: records.map((record) => memoryReference(record, visibility)),
+		memoryReferences: records.map((record) => memoryReference(record, visibility, exactRevision)),
 		sourceDigest: sourceDigest(text),
 	};
 }
@@ -134,6 +158,31 @@ export function memorySourceDetails(records: readonly MemoryRecord[], visibility
 const safeViews = sourceRegistry.memoryViews;
 
 export function preserveMemoryToolView(original: Result, projected: Result): Result {
+	const details = object(original.details);
+	const retrieval = object(details?.retrieval);
+	if (original.toolName === MEMORY_SEARCH_TOOL && retrieval && Object.hasOwn(retrieval, "evidenceView")) {
+		const view = object(retrieval.evidenceView);
+		const length = resultText(projected.content)?.length ?? 0;
+		// A generic tool preview can cut through the evidence JSON. Carry its budget to
+		// the request policy, which can rebuild the view from currently authorized rows.
+		// Only the size crosses this boundary; the preview never becomes a trusted body.
+		const previous = view?.maximumCharacters;
+		const maximumCharacters =
+			typeof previous === "number" && Number.isSafeInteger(previous) && previous >= 0
+				? Math.min(previous, length)
+				: length;
+		return {
+			...original,
+			content: projected.content,
+			details: {
+				...details,
+				retrieval: {
+					...retrieval,
+					evidenceView: { ...view, maximumCharacters },
+				},
+			},
+		};
+	}
 	if (safeViews.has(original) || validMemoryResultText(original)) safeViews.add(projected);
 	return projected;
 }
@@ -187,7 +236,7 @@ export function currentAccess(events: EventBus, ctx: ExtensionContext, activeToo
 					!row.verifications.some(({ verifiedContentRevision }) => verifiedContentRevision === row.contentRevision)
 				)
 					return;
-				const current = memoryReference(row, visibility);
+				const current = memoryReference(row, visibility, reference.recordRevision !== undefined);
 				const anchor = reference.taskBranchId;
 				if (anchor && !ctx.sessionManager.getBranch().some(({ id }) => id === anchor)) return;
 				if (JSON.stringify({ ...current, taskBranchId: anchor }) === JSON.stringify(reference)) return row;

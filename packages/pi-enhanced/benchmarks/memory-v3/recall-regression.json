@@ -1,0 +1,268 @@
+{
+  "corpus": [
+    [
+      "date",
+      "The payroll CSV importer accepts dates only in YYYY-MM-DD format."
+    ],
+    [
+      "bucket",
+      "The thumbnail worker reads original photos from the bucket named photo-staging."
+    ],
+    [
+      "refund",
+      "A refund above 400 euros requires two distinct reviewers from Finance."
+    ],
+    [
+      "retention",
+      "Support ticket attachments are retained for 21 days before automatic deletion."
+    ],
+    [
+      "metrics",
+      "The metrics receiver listens on TCP port 9417."
+    ],
+    [
+      "replay",
+      "Replay batch size is capped at 64 events per transaction."
+    ],
+    [
+      "catalog",
+      "The product catalogue switches to its last local snapshot when the remote service times out."
+    ],
+    [
+      "preview",
+      "Draft invoice PDFs carry a PREVIEW watermark."
+    ],
+    [
+      "ios",
+      "An iOS test build is signed with the Mobile QA certificate."
+    ],
+    [
+      "coupon",
+      "同一订单最多叠加两张优惠券。"
+    ],
+    [
+      "stamp",
+      "发货清单上的时间统一按上海时区显示。"
+    ],
+    [
+      "invoice",
+      "发票去重以税号和发票号码的组合为准。"
+    ],
+    [
+      "theme",
+      "高对比度模式的开关在“辅助功能”菜单中。"
+    ],
+    [
+      "journal",
+      "删除项目成员时，审计日志必须记录操作者和被移除者的账号。"
+    ],
+    [
+      "round",
+      "计算运费时，重量向上取整到下一个整公斤。"
+    ],
+    [
+      "schema",
+      "报表服务只接受第三版消息格式。"
+    ],
+    [
+      "cart",
+      "购物车在最后一次修改后的第七天自动清空。"
+    ],
+    [
+      "export",
+      "库存盘点结果导出为制表符分隔的文本文件。"
+    ]
+  ],
+  "positive": [
+    [
+      "p01",
+      "工资数据表里日期应该按什么格式填？",
+      "date"
+    ],
+    [
+      "p02",
+      "缩略图任务从哪个桶读取原图？",
+      "bucket"
+    ],
+    [
+      "p03",
+      "How many people must sign off a €500 reimbursement and from which department?",
+      "refund"
+    ],
+    [
+      "p04",
+      "客服工单的附件多久会被自动删除？",
+      "retention"
+    ],
+    [
+      "p05",
+      "What port do I send telemetry measurements to?",
+      "metrics"
+    ],
+    [
+      "p06",
+      "How many events can one replay transaction contain?",
+      "replay"
+    ],
+    [
+      "p07",
+      "商品目录远程请求超时后读哪份数据？",
+      "catalog"
+    ],
+    [
+      "p08",
+      "What mark is printed on the PDF of an invoice before finalisation?",
+      "preview"
+    ],
+    [
+      "p09",
+      "iOS 测试包应该用哪张证书签名？",
+      "ios"
+    ],
+    [
+      "p10",
+      "How many vouchers can a customer combine on the same order?",
+      "coupon"
+    ],
+    [
+      "p11",
+      "发货单上的时刻用哪个时区？",
+      "stamp"
+    ],
+    [
+      "p12",
+      "Which pair of identifiers distinguishes duplicate invoices?",
+      "invoice"
+    ],
+    [
+      "p13",
+      "Where can a user enable the high contrast display setting?",
+      "theme"
+    ],
+    [
+      "p14",
+      "移除项目成员时必须留下谁的账号？",
+      "journal"
+    ],
+    [
+      "p15",
+      "How should parcel weight be rounded when pricing delivery?",
+      "round"
+    ],
+    [
+      "p16",
+      "报表服务能接收哪一版消息？",
+      "schema"
+    ],
+    [
+      "p17",
+      "How long does an untouched shopping cart last?",
+      "cart"
+    ],
+    [
+      "p18",
+      "盘点库存导出的列之间用什么字符隔开？",
+      "export"
+    ]
+  ],
+  "far": [
+    [
+      "f01",
+      "海獭用什么办法打开贝壳？"
+    ],
+    [
+      "f02",
+      "Which wood is traditionally used to make violin bows?"
+    ],
+    [
+      "f03",
+      "国际象棋王车易位必须满足什么条件？"
+    ],
+    [
+      "f04",
+      "How do I remove coffee stains from a linen shirt?"
+    ],
+    [
+      "f05",
+      "黄山最高峰叫什么？"
+    ],
+    [
+      "f06",
+      "What causes the blue colour of glacial ice?"
+    ],
+    [
+      "f07",
+      "家庭烘焙怎样判断酵母是否还有活性？"
+    ],
+    [
+      "f08",
+      "Which muscles flex the human elbow?"
+    ],
+    [
+      "f09",
+      "西班牙语的过去完成时怎样变位？"
+    ],
+    [
+      "f10",
+      "When was the first modern Olympic marathon held?"
+    ],
+    [
+      "f11",
+      "水彩画上如何表现湿石板的反光？"
+    ],
+    [
+      "f12",
+      "How is a grand piano tuned?"
+    ]
+  ],
+  "near": [
+    [
+      "n01",
+      "工资 CSV 的文件编码必须是 UTF-8 还是 GBK？"
+    ],
+    [
+      "n02",
+      "Which encryption key protects the original photos in the thumbnail bucket?"
+    ],
+    [
+      "n03",
+      "退款审批的客服邮箱地址是什么？"
+    ],
+    [
+      "n04",
+      "What is the maximum allowed upload size for a support ticket attachment?"
+    ],
+    [
+      "n05",
+      "指标接收器用哪一套身份认证协议？"
+    ],
+    [
+      "n06",
+      "How many seconds does replay wait before retrying a failed transaction?"
+    ],
+    [
+      "n07",
+      "商品目录快照每周几做压缩？"
+    ],
+    [
+      "n08",
+      "Which font is used for the watermark on draft invoice PDFs?"
+    ],
+    [
+      "n09",
+      "iOS 测试证书的到期日期是几号？"
+    ],
+    [
+      "n10",
+      "Which currencies are eligible for voucher redemption?"
+    ],
+    [
+      "n11",
+      "审计日志在数据库里存在哪张表？"
+    ],
+    [
+      "n12",
+      "Which character encoding is used for inventory count exports?"
+    ]
+  ]
+}

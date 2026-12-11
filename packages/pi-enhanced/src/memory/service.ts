@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { AnswerEvidence } from "./answer-evidence.ts";
 import type { KnowledgeService } from "../knowledge/service.ts";
 import type { DocumentDisclosure } from "../knowledge/tools.ts";
 import {
@@ -14,6 +15,7 @@ import {
 	inferMemoryType,
 	isVisibleVerifiedMemory,
 	MAINTENANCE_ACTIONS,
+	MAX_MEMORY_QUERY_LENGTH,
 	type MaintenanceProposal,
 	MEMORY_CATEGORIES,
 	MEMORY_KINDS,
@@ -44,15 +46,16 @@ import {
 	type VerifiedMemorySnapshot,
 } from "./contracts.ts";
 import { CoreMemoryStore } from "./core-memory.ts";
+import { type DreamModel, dreamBatches, parseDream } from "./dream-consolidation.ts";
 import { MemoryError } from "./errors.ts";
 import { type GovernancePlan, type MemoryGovernanceConfig, planMemoryGovernance } from "./governance.ts";
 import { type LocalMemoryProvider, scopedContentHash } from "./provider.ts";
 import { openLocalMemoryProvider } from "./storage.ts";
 
+const DREAM_SUMMARY = "dream-summary:";
 const MAX_CONTENT_LENGTH = 8_000;
 const DREAM_TTL_MS = 30 * 24 * 60 * 60 * 1_000;
 const WORKING_TTL_MS = 24 * 60 * 60 * 1_000;
-const MAX_QUERY_LENGTH = 500;
 const MAX_SOURCE_REF_LENGTH = 1_000;
 const DEFAULT_SEARCH_LIMIT = 20;
 const MAX_SEARCH_LIMIT = 50;
@@ -110,6 +113,7 @@ export class MemoryService {
 
 	async saveCandidate(input: NewMemoryInput): Promise<MemoryRecord> {
 		if (parseTaskDreamSource(input.source?.ref ?? "")) throw validationError("Reserved Task Dream source");
+		if (input.source?.ref?.trim().startsWith(DREAM_SUMMARY)) throw validationError("Reserved Dream summary source");
 		if (input.source?.ref?.trim().startsWith(KNOWLEDGE_PREFIX)) throw validationError("Reserved document source");
 		return this.saveCandidateRecord(input);
 	}
@@ -125,6 +129,7 @@ export class MemoryService {
 			input.metadata?.category !== "preference" ||
 			(input.type !== undefined && input.type !== "preference") ||
 			parseTaskDreamSource(input.source.ref.trim()) ||
+			input.source.ref.trim().startsWith(DREAM_SUMMARY) ||
 			input.source.ref.trim().startsWith(KNOWLEDGE_PREFIX)
 		)
 			throw validationError("Expected an explicit user preference");
@@ -151,7 +156,7 @@ export class MemoryService {
 				existing.subjectKey !== key ||
 				existing.data?.value !== value ||
 				existing.lifecycle !== "active" ||
-				!["candidate", "verified"].includes(existing.status) ||
+				!["candidate", "verified", "stale"].includes(existing.status) ||
 				!existing.sources.every((source) => source.type === "user")
 			)
 				throw validationError("Existing preference requires review");
@@ -250,6 +255,7 @@ export class MemoryService {
 		derivation?: { id: string; revision: number; reason: string },
 		validateSource?: () => void,
 		validateExisting?: (record: MemoryRecord) => void,
+		afterSave?: (id: string) => void,
 	): Promise<MemoryRecord> {
 		this.assertOpen();
 		if (!MEMORY_KINDS.includes(input.kind)) throw validationError("Unsupported memory kind");
@@ -285,7 +291,20 @@ export class MemoryService {
 				kind: input.kind,
 				content,
 				normalizedContent: normalizeMemoryText(content),
-				contentHash: scopedContentHash(normalizeMemoryText(content), input.kind, type, scope, data?.taskId),
+				contentHash:
+					scope?.kind === "project" && (derivation || sourceRef.startsWith(DREAM_SUMMARY))
+						? createHash("sha256")
+								.update(
+									JSON.stringify([
+										normalizeMemoryText(content),
+										input.kind,
+										type,
+										metadata.subjectKey,
+										derivation ? [derivation.id, derivation.revision] : sourceRef,
+									]),
+								)
+								.digest("hex")
+						: scopedContentHash(normalizeMemoryText(content), input.kind, type, scope, data?.taskId),
 				source: {
 					type: input.source.type,
 					ref: sourceRef,
@@ -297,6 +316,7 @@ export class MemoryService {
 			},
 			validateSource,
 			validateExisting,
+			afterSave,
 		);
 	}
 
@@ -309,7 +329,7 @@ export class MemoryService {
 		const text =
 			query.text === "" && (preferenceKey || (query.types?.length === 1 && query.types[0] === "working"))
 				? ""
-				: validateText(query.text, "Search query", MAX_QUERY_LENGTH);
+				: validateText(query.text, "Search query", MAX_MEMORY_QUERY_LENGTH);
 		if (query.conditions && (!Array.isArray(query.conditions) || query.conditions.length > 32))
 			throw validationError("Search conditions are invalid");
 		const conditions = query.conditions?.map((tag) => validateText(tag, "Search condition", MAX_CONDITION_LENGTH));
@@ -359,31 +379,32 @@ export class MemoryService {
 			...(query.categories ? { categories: query.categories } : {}),
 			...(query.lifecycles ? { lifecycles: query.lifecycles } : {}),
 		};
-		const isCurrent = (record: MemoryRecord) =>
-			matchesMemoryScope(record, query.visibility) &&
-			matchesMemoryQuery(record, providerQuery) &&
-			(record.status !== "verified" || this.isTrustedForModel(record, query.visibility?.taskId));
-		const records = await this.provider.search(providerQuery);
-		const current = records.filter(isCurrent);
-		const select = (rows: MemoryRecord[]) => {
-			if (!statuses.includes("verified")) return rows.slice(0, limit);
-			let preferred = false;
-			return rows
-				.filter((row) => {
-					if (row.status !== "verified" || row.type !== "preference" || row.subjectKey !== (preferenceKey ?? text))
-						return true;
-					if (preferred) return false;
+		const originalQuestion = query.originalQuestion === undefined ? text :
+			validateText(query.originalQuestion, "Original question", MAX_MEMORY_QUERY_LENGTH);
+		const evidence = query.automatic && !preferenceKey ? new AnswerEvidence(originalQuestion) : undefined;
+		let preferred = false;
+		return this.provider.search(providerQuery, (row) => {
+			const allowed = (record: MemoryRecord) =>
+				matchesMemoryScope(record, query.visibility) && matchesMemoryQuery(record, providerQuery);
+			if (!allowed(row)) return null;
+			if (row.status === "verified") {
+				const seen = new Set<string>();
+				while (this.hiddenByDreamAlias(row, query.visibility?.taskId)) {
+					if (seen.has(row.id) || this.modelReview(row, query.visibility?.taskId, true).state !== "current")
+						return null;
+					seen.add(row.id);
+					const target = this.provider.getCurrent(this.provider.dreamAlias(row)!.id);
+					if (!target || !allowed(target)) return null;
+					row = target;
+				}
+				if (!this.isTrustedForModel(row, query.visibility?.taskId) || (evidence && !evidence.accepts(row))) return null;
+				if (row.type === "preference" && row.subjectKey === (preferenceKey ?? text)) {
+					if (preferred) return null;
 					preferred = true;
-					return true;
-				})
-				.slice(0, limit);
-		};
-		if (current.length === records.length || records.length < limit || limit === MAX_SEARCH_LIMIT)
-			return select(current);
-
-		// Invalidated file evidence must not crowd out valid lower-ranked records.
-		const candidates = await this.provider.search({ ...providerQuery, limit: MAX_SEARCH_LIMIT });
-		return select(candidates.filter(isCurrent));
+				}
+			}
+			return row;
+		});
 	}
 
 	async list(
@@ -491,14 +512,19 @@ export class MemoryService {
 		validateRevision(expectedRevision);
 		const current = await this.require(memoryId);
 		if (current.revision !== expectedRevision) throw revisionConflict();
-		if (dreamOrigins(current).length) throw validationError("Task Dream content is fixed to its source revision");
+		if (dreamOrigins(current).length || current.sources.some((s) => s.ref.startsWith(DREAM_SUMMARY)))
+			throw validationError("Task Dream content is fixed to its source revision");
 		if (current.sources.some(({ ref }) => ref.startsWith(KNOWLEDGE_PREFIX)))
 			throw validationError("Document facts are fixed to the cited source");
 		const validated = validateContent(content);
 		const normalized = normalizeMemoryText(validated);
 		const type = current.type ?? inferMemoryType(current.kind, current.category);
 		const structured = validateMemoryData(type, data);
-		if (current.data?.value !== undefined && structured !== undefined && structured.value === undefined)
+		if (
+			current.data?.value !== undefined &&
+			(structured !== undefined || normalized !== normalizeMemoryText(current.content)) &&
+			structured?.value === undefined
+		)
 			throw validationError("Structured preference requires a value");
 		if (structured && current.type === "working" && current.data?.taskId !== structured.taskId)
 			throw validationError("Working memory task binding cannot be changed by a content edit");
@@ -512,6 +538,7 @@ export class MemoryService {
 			!source ||
 			!MEMORY_SOURCE_TYPES.includes(source.type) ||
 			parseTaskDreamSource(source.ref) ||
+			source.ref.trim().startsWith(DREAM_SUMMARY) ||
 			source.ref.trim().startsWith(KNOWLEDGE_PREFIX)
 		)
 			throw validationError("A revision requires a traceable source");
@@ -537,6 +564,172 @@ export class MemoryService {
 			expectedRevision,
 			now: Date.now(),
 		});
+	}
+
+	private dreamInput(record: MemoryRecord): boolean {
+		if (
+			record.scope?.kind !== "project" ||
+			!record.subjectKey ||
+			!isVisibleVerifiedMemory(record, {}) ||
+			record.sources.some((s) => s.ref.startsWith(DREAM_SUMMARY))
+		)
+			return false;
+		this.provider.checkSubjectCoverage(undefined, record.subjectKey);
+		const proof = record.verifications.filter((v) => v.verifiedContentRevision === record.contentRevision);
+		if (this.isProjectPromotion(record)) return proof.length > 0 && this.promotionCurrent(record, true);
+		if (record.type === "preference")
+			return record.data?.value !== undefined && proof.some((v) => v.type === "user_confirmed");
+		return proof.length > 0 && proof.every((v) => v.type === "file_observed") && this.fileProofCurrent(record);
+	}
+
+	private isProjectPromotion(record: MemoryRecord) {
+		return record.scope?.kind === "project" && record.sources.some((s) => /^memory:[^:]+:\d+:session:/.test(s.ref));
+	}
+
+	private promotionCurrent(record: MemoryRecord, fileOnly = false): boolean {
+		if (!this.isProjectPromotion(record)) return true;
+		const origins = new Set(
+			record.sources.flatMap((s) => {
+				const ref = /^memory:([^:]+):(\d+):session:/.exec(s.ref);
+				return ref ? [ref[1] + ":" + ref[2]] : [];
+			}),
+		);
+		// A legacy row may have been shared by two unrelated promotions. Its topic
+		// cannot be attributed safely until the originals have been promoted separately.
+		if (origins.size !== 1) return false;
+		const [id, revision] = [...origins][0]!.split(":");
+		const src = this.provider.getCurrent(id!);
+		return (
+			!!src &&
+			src.scope?.kind === "task" &&
+			src.revision === Number(revision) &&
+			this.provider.hasDerivation(record.id, src.id) &&
+			src.content === record.content &&
+			isVisibleVerifiedMemory(src, { taskId: src.scope.id }) &&
+			(!fileOnly || this.isDreamEvidence(src, src.scope.id)) &&
+			this.isTrustedForModel(src, src.scope.id)
+		);
+	}
+
+	private hiddenByDreamAlias(record: MemoryRecord, taskId?: string) {
+		const alias = this.provider.dreamAlias(record);
+		if (!alias) return false;
+		const target = this.provider.getCurrent(alias.id);
+		return (
+			!!target &&
+			target.revision === alias.revision &&
+			target.subjectKey === record.subjectKey &&
+			(record.type !== "episodic" ||
+				(record.data?.occurredAt ?? record.createdAt) === (target.data?.occurredAt ?? target.createdAt)) &&
+			this.dreamInput(target) &&
+			(!taskId || !this.subjectConflicts(taskId, target).length)
+		);
+	}
+
+	private summaryCurrent(record: MemoryRecord) {
+		const source = record.sources.find((s) => s.ref.startsWith(DREAM_SUMMARY));
+		if (!source) return true;
+		const plan = this.provider.currentProposal(source.ref.slice(DREAM_SUMMARY.length));
+		return (
+			!!plan &&
+			plan.status === "applied" &&
+			plan.proposedContent === record.content &&
+			plan.sourceIds.length >= 2 &&
+			this.provider.independentDreamSources(plan.sourceIds.flatMap((id) => this.provider.getCurrent(id) ?? [])) >=
+				2 &&
+			plan.sourceIds.every((id, i) => {
+				const original = this.provider.getCurrent(id);
+				return (
+					!!original &&
+					original.subjectKey === record.subjectKey &&
+					original.revision === plan.expectedRevisions[i] &&
+					this.dreamInput(original)
+				);
+			})
+		);
+	}
+
+	async consolidateDreams(model: DreamModel, current: () => boolean = () => true, scheduled = false) {
+		this.assertOpen();
+		const result = { merged: 0, candidates: [] as string[] };
+		if (!current() || (scheduled && !this.provider.claimDreamDay(Date.now()))) return result;
+		const groups = new Map<string, MemoryRecord[]>();
+		for (const r of this.provider.dreamInputs()) {
+			if (!this.dreamInput(r) || r.content.length > 1800) continue;
+			const key = JSON.stringify([r.subjectKey, r.type, r.kind, r.type === "preference" ? r.data?.value : null]);
+			const group = groups.get(key) ?? [];
+			group.push(r);
+			groups.set(key, group);
+		}
+		const failures: unknown[] = [];
+		for (const group of groups.values())
+			for (const rows of dreamBatches(group)) {
+				const batch =
+					"auto-" +
+					createHash("sha256")
+						.update(JSON.stringify([this.scope.projectId, rows.map((r) => [r.id, r.revision])]))
+						.digest("hex");
+				const owner = randomUUID();
+				if (!this.provider.claimDreamBatch(batch, owner)) continue;
+				try {
+					const check = () => {
+						if (
+							!current() ||
+							!this.provider.ownsDreamBatch(batch, owner) ||
+							!rows.every((r) => {
+								const live = this.provider.getCurrent(r.id);
+								return live && sameMemoryRevision(r, live) && this.dreamInput(live);
+							})
+						)
+							throw validationError("Dream source changed");
+					};
+					const inputs = rows.map((r) => ({ type: r.type, content: validateContent(r.content) }));
+					check();
+					const parsed = parseDream(await model(inputs, check), inputs);
+					for (const [from, to] of parsed.aliases) {
+						if (rows[from]?.data?.outcome !== rows[to]?.data?.outcome)
+							throw validationError("Contradictory episode outcomes cannot be merged");
+					}
+					const cited = parsed.citations.map((i) => rows[i]!);
+					const independent = () =>
+						this.provider.independentDreamSources(
+							cited,
+							parsed.aliases.map(([a, b]) => [rows[a]!, rows[b]!] as const),
+						) >= 2;
+					const lesson = parsed.lesson && independent() ? parsed.lesson : null;
+					const finish = (id: string | null) =>
+						this.provider.finishDream(batch, rows, parsed.aliases, lesson ? cited : [], lesson, id, () => {
+							check();
+							if (lesson && !independent()) throw validationError("Dream citations are no longer independent");
+						});
+					if (lesson) {
+						const saved = await this.saveCandidateRecord(
+							{
+								kind: "experience",
+								type: "semantic",
+								scope: { kind: "project" },
+								content: lesson,
+								metadata: { category: "procedure", subjectKey: rows[0]!.subjectKey, tags: ["auto-dream"] },
+								source: { type: "session", ref: DREAM_SUMMARY + batch },
+							},
+							undefined,
+							check,
+							() => {
+								throw validationError("Existing memory owns this summary");
+							},
+							finish,
+						);
+						result.candidates.push(saved.id);
+					} else finish(null);
+					result.merged += parsed.aliases.length;
+				} catch (error) {
+					failures.push(error);
+				} finally {
+					this.provider.releaseDreamBatch(batch, owner);
+				}
+			}
+		if (failures.length) throw failures[0];
+		return result;
 	}
 
 	async taskDreamCandidates(taskId: string): Promise<readonly MemoryRecord[]> {
@@ -621,6 +814,7 @@ export class MemoryService {
 	private modelReview(
 		record: MemoryRecord,
 		taskId?: string,
+		includeAlias = false,
 	): { state: "current" | "conflict" | "needs_review" | "invalid"; evidence: readonly string[] } {
 		return this.provider.withReadSnapshot(() => {
 			try {
@@ -629,6 +823,9 @@ export class MemoryService {
 					!current ||
 					!sameMemoryRevision(record, current) ||
 					current.status !== "verified" ||
+					!this.promotionCurrent(current) ||
+					!this.summaryCurrent(current) ||
+					(!includeAlias && this.hiddenByDreamAlias(current, taskId)) ||
 					!this.hasCurrentDreamEvidence(current) ||
 					!this.fileProofCurrent(current, true)
 				)
@@ -704,6 +901,7 @@ export class MemoryService {
 		expectedRevision: number,
 		reason: string,
 		ctx: ExtensionCommandContext,
+		topic?: string,
 	): Promise<MemoryRecord> {
 		this.assertOpen();
 		validateRevision(expectedRevision);
@@ -742,7 +940,7 @@ export class MemoryService {
 				},
 				metadata: {
 					category: record.category,
-					subjectKey: record.subjectKey,
+					subjectKey: topic ?? record.subjectKey,
 					tags: record.tags,
 					importance: record.importance,
 				},
@@ -765,7 +963,7 @@ export class MemoryService {
 		try {
 			confirmed = await ctx.ui.confirm(
 				"确认项目记忆",
-				`类型：${current.kind}\n内容：${current.content.slice(0, 500)}\n\n确认这条内容可标记为 verified？`,
+				`类型：${current.kind}\n内容：${current.content.slice(0, 500)}${current.data?.value === undefined ? "" : "\n偏好值：" + JSON.stringify(current.data.value)}\n\n确认这条内容可标记为 verified？`,
 			);
 		} catch {
 			throw validationError("User confirmation failed");
@@ -779,8 +977,11 @@ export class MemoryService {
 			throw validationError("Document facts require current source verification");
 		return this.provider.setStatus({
 			id: current.id,
+
 			validateSource: () => {
 				checkSession?.();
+				if (!this.promotionCurrent(current) || !this.summaryCurrent(current))
+					throw validationError("Dream evidence changed");
 				if (!this.hasCurrentDreamEvidence(current))
 					throw validationError("Task Dream source changed or is no longer available");
 				if (!dreamOrigins(current).length && current.scope?.kind === "task") {
@@ -812,7 +1013,8 @@ export class MemoryService {
 		if (current.status !== "candidate" && current.status !== "stale") {
 			throw validationError(`Cannot verify a ${current.status} memory`);
 		}
-		if (dreamOrigins(current).length) throw validationError("Task Dream requires interactive approval");
+		if (dreamOrigins(current).length || current.sources.some((s) => s.ref.startsWith(DREAM_SUMMARY)))
+			throw validationError("Task Dream requires interactive approval");
 		if (current.sources.some(({ ref }) => ref.startsWith(KNOWLEDGE_PREFIX)))
 			throw validationError("Document facts require the original source");
 		const relativePath = validateText(evidence.relativePath, "Evidence path", MAX_SOURCE_REF_LENGTH);

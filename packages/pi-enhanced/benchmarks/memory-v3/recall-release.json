@@ -1,0 +1,27 @@
+{
+  "corpus": [
+    ["snapshot","The backup coordinator writes completed archives to the bucket named cedar-vault."],
+    ["format","客户名单导出的日期格式固定为 DD/MM/YYYY。"],
+    ["timeout","Timed-out image downloads fall back to the last thumbnail on disk."],
+    ["period","数据库慢查询日志会保留十四天。"],
+    ["quota","Expense claims above 750 dollars require manual review."],
+    ["reviewers","Two budget owners must sign off on a manually reviewed expense claim."]
+  ],
+  "positive": [
+    ["a1","已打包的备份要上传到哪个存储桶？","snapshot"],
+    ["a2","Which date pattern is required for the exported customer roster?","format"],
+    ["a3","图片下载超时后使用哪里的缩略图？","timeout"],
+    ["a4","How long are slow query logs kept?","period"]
+  ],
+  "near": [
+    ["b1","Which encryption algorithm protects completed backup archives?"],
+    ["b2","客户名单导出时采用哪种字符编码？"],
+    ["b3","图片下载的超时时间是多少秒？"],
+    ["b4","Which table stores the slow query logs?"]
+  ],
+  "far": [
+    ["c1","紫甘蓝为什么遇到醋会变色？"],
+    ["c2","How are the strings of a cello tuned?"]
+  ],
+  "combined": ["For expense claims, above what amount is manual review required, and how many budget owners must approve?",["quota","reviewers"]]
+}

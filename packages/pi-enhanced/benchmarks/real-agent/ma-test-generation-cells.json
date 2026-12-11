@@ -1,0 +1,95 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "batch-count-provided",
+      "sourceMode": "provided",
+      "intent": "bug",
+      "goal": "count_batches(n, size) returns the minimum batches for n nonnegative items, using positive batch size. An empty input requires zero batches.",
+      "files": {
+        "app.py": "def count_batches(n, size):\n    return n // size\n",
+        "test_public.py": "from app import count_batches\n\ndef test_partial():\n    assert count_batches(7, 3) == 3\n"
+      },
+      "editable": [
+        "app.py"
+      ]
+    },
+    {
+      "id": "overlap-empty",
+      "sourceMode": "generated",
+      "intent": "bug",
+      "goal": "Fix overlap_length(a,b,c,d) for half-open integer intervals [a,b) and [c,d), including disjoint and touching intervals. The result must be a nonnegative integer. Inputs satisfy a<=b and c<=d.",
+      "files": {
+        "app.py": "def overlap_length(a,b,c,d):\n    return min(b,d)-max(a,c)\n"
+      },
+      "editable": [
+        "app.py"
+      ]
+    },
+    {
+      "id": "prefix-feature",
+      "sourceMode": "auto",
+      "intent": "feature",
+      "goal": "Implement drop_prefix(text, prefix). Remove exactly one leading prefix when present. Preserve text for an empty or absent prefix, including matching text in the middle. Treat strings literally.",
+      "files": {
+        "app.py": "def drop_prefix(text,prefix):\n    return text\n"
+      },
+      "editable": [
+        "app.py"
+      ]
+    },
+    {
+      "id": "stable-unique",
+      "sourceMode": "auto",
+      "intent": "bug",
+      "goal": "unique(items) accepts a list of integers. Return each distinct number exactly once in original first-appearance order. Keep empty list support.",
+      "files": {
+        "app.py": "def unique(items):\n    return sorted(set(items))\n",
+        "test_public.py": "from app import unique\n\ndef test_empty():\n    assert unique([]) == []\n"
+      },
+      "editable": [
+        "app.py"
+      ]
+    }
+  ],
+  "privateOracleSha256": "4ecfeca4512c9a8dcc34db8296ab352f7266e9f013501447b72eab0492aa932b",
+  "image": "sha256:309133b814f07b1ec715984cdaf5c35f26cf1e0500bc85732442b69af5ca753f",
+  "model": "deepseek-flash",
+  "codeModel": "deepseek-flash",
+  "testModel": "deepseek-flash",
+  "proApproval": false,
+  "repeats": 1,
+  "parentLimits": {
+    "tier": "standard",
+    "maxTotalTokens": 30000,
+    "maxRequests": 12,
+    "maxTotalCostUsd": 0.03,
+    "maxOutputTokensPerRequest": 1536,
+    "timeoutMs": 180000
+  },
+  "testLimits": {
+    "generationRequests": 2,
+    "revisionAttempts": 1,
+    "baselineRuns": 2,
+    "pytestRunsIncludingBaseline": 3,
+    "pytestMsPerRun": 30000,
+    "pytestTotalMs": 90000
+  },
+  "totals": {
+    "cells": 4,
+    "requests": 48,
+    "tokens": 120000,
+    "costUsd": 0.12
+  },
+  "metrics": [
+    "valid_generated_suite / cells_requiring_generation",
+    "behavioral_failure_on_original / bug_cells_requiring_generation",
+    "generated_suite_rejects_mutant / cells_requiring_generation",
+    "final_hidden_contract_pass / all_cells",
+    "final_hidden_regression_pass / all_cells",
+    "existing_passing_tests_preserved / existing_baseline_passes",
+    "gateway_receipts_input_output_tokens_usd_elapsed_per_cell"
+  ],
+  "isolation": "Create a fresh workspace per cell containing only files. Give workers goal, public artifacts and authorized files. Copy the exported app.py into a separate offline grading workspace; the private oracle, reference and mutant never enter worker prompts, image mounts or test-generation context.",
+  "stop": "One run per cell. Keep missing observations and partial cells; no restart or paid retry. Live calls require fresh separate approval."
+}

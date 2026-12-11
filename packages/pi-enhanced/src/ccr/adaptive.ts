@@ -1,6 +1,9 @@
+import { assessPytest, comparePytest, initialRepairState, type RepairState } from "./repair-progress.ts";
+export { assessPytest, comparePytest } from "./repair-progress.ts";
+import { readRepairBudget } from "./repair-budget.ts";
 import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { PytestEvidence } from "../sandbox/pytest.ts";
+import { isPytestSupportFile, type PytestEvidence } from "../sandbox/pytest.ts";
 
 const provider = "local-ccr";
 const flash = "DeepSeek/deepseek-flash";
@@ -8,44 +11,25 @@ const pro = "DeepSeek/deepseek-v4-pro";
 const readOnlyTools = new Set(["read", "find", "grep", "ls"]);
 type Versions = ReadonlyMap<string, string>;
 
-interface RepairState {
-	failures: number;
-	target?: string;
-	failedVersions: readonly string[];
-}
-
-const initialRepairState: RepairState = { failures: 0, failedVersions: [] };
-
-export function assessPytest(
-	state: RepairState,
-	evidence: Pick<PytestEvidence, "status" | "canRunAgain">,
-	version: string,
-	target: string,
-	hasRepair: boolean,
-): { state: RepairState; eligible: boolean; reason: string } {
-	if (evidence.status === "passed") return { state: initialRepairState, eligible: false, reason: "pytest_passed" };
-	if (evidence.status !== "failed") return { state, eligible: false, reason: evidence.status };
-	if (!hasRepair || state.failedVersions.includes(version)) return { state, eligible: false, reason: "no_new_repair" };
-
-	const failures = state.target === target ? state.failures + 1 : 1;
-	const next = { failures, target, failedVersions: [...state.failedVersions, version] };
-	if (failures < 2) return { state: next, eligible: false, reason: "first_repair_failure" };
-	if (!evidence.canRunAgain) return { state: next, eligible: false, reason: "pytest_limit" };
-	return { state: next, eligible: true, reason: "two_repair_failures" };
-}
-
 /** The only evidence source is the Sandbox instance owning these tools. */
 export function registerAdaptiveRouter(
 	pi: ExtensionAPI,
 	readVersions: () => Versions | undefined,
 	testFiles: () => readonly string[],
 	relativePath: (path: string) => string | undefined,
+	checkBudget = readRepairBudget,
 ): (id: string, result: PytestEvidence) => void {
 	let versions: Versions | undefined;
 	let repair: RepairState = initialRepairState;
 	let hasRepair = false;
 	let active = false;
 	let upgraded = false;
+	let verified: { target: string; version: string } | undefined;
+	let closed = false;
+	let declined = false;
+	let retryAfter: { version: string; verificationMs: number } | undefined;
+	let switchedTarget: string | undefined;
+	let expectedSuite: PytestEvidence["comparison"];
 	let epoch = 0;
 	let input = 0;
 	let output = 0;
@@ -82,6 +66,17 @@ export function registerAdaptiveRouter(
 	pi.on("session_start", (event, ctx) => {
 		resetTask();
 		upgraded = false;
+		verified = undefined;
+		switchedTarget = undefined;
+		expectedSuite = undefined;
+		declined = false;
+		retryAfter = undefined;
+		closed = ctx.sessionManager
+			.getBranch()
+			.some(
+				(entry) =>
+					entry.type === "custom" && ["ccr-repair-closed", "ccr-pytest-decision"].includes(entry.customType),
+			);
 		input = 0;
 		output = 0;
 		active =
@@ -104,13 +99,32 @@ export function registerAdaptiveRouter(
 	});
 	pi.on("before_agent_start", () => {
 		resetTask();
-		if (active) {
+		expectedSuite = undefined;
+		verified = undefined;
+		if (active || upgraded) {
 			versions = readVersions();
 			if (versions) repair = { failures: 0, failedVersions: [versionId(versions)] };
 		}
 	});
-	pi.on("tool_call", (event) => {
-		if (!active || !versions || (event.toolName !== "edit" && event.toolName !== "write")) return;
+	pi.on("tool_call", (event, ctx) => {
+		if (closed && event.toolName === "run_tests")
+			return { block: true, reason: "CCR verification is closed for this session" };
+		if (event.toolName !== "edit" && event.toolName !== "write") return;
+		if (closed) return { block: true, reason: "CCR repair closed: verification or model budget exhausted" };
+		verified = undefined;
+		if (retryAfter && ctx.model?.provider === provider) {
+			const current = readVersions();
+			if (!current || versionId(current) !== retryAfter.version)
+				return { block: true, reason: "CCR source snapshot changed; run the approved tests first" };
+			const budget = checkBudget(pi, ctx, ctx.model.id, retryAfter.verificationMs, "afterEdit");
+			if (!budget.allowed) {
+				closed = true;
+				pi.appendEntry("ccr-repair-closed", { reason: budget.reason, version: retryAfter.version });
+				ctx.abort();
+				return { block: true, reason: budget.reason };
+			}
+		}
+		if (!active || !versions) return;
 		const current = readVersions();
 		if (!current || versionId(current) !== versionId(versions)) resetTask();
 	});
@@ -120,8 +134,13 @@ export function registerAdaptiveRouter(
 		output += event.message.usage.output;
 		const test = evidence;
 		evidence = undefined;
-		if (!active || upgraded || ctx.model?.provider !== provider || ctx.model.id !== flash) return;
-		if (event.message.provider !== provider || event.message.model !== flash || event.outcome !== "completed") {
+		if ((!active && !upgraded) || ctx.model?.provider !== provider || ctx.model.id !== (upgraded ? pro : flash))
+			return;
+		if (
+			event.message.provider !== provider ||
+			event.message.model !== ctx.model.id ||
+			event.outcome !== "completed"
+		) {
 			resetTask();
 			return;
 		}
@@ -150,7 +169,7 @@ export function registerAdaptiveRouter(
 			if (
 				!path ||
 				!current.has(path) ||
-				testFiles().includes(path) ||
+				isPytestSupportFile(path, testFiles()) ||
 				result.isError ||
 				changed.some((file) => file !== path)
 			) {
@@ -160,23 +179,69 @@ export function registerAdaptiveRouter(
 			}
 			if (changed.length > 0) {
 				hasRepair = true;
+				if (retryAfter) retryAfter.version = version;
 				record(ctx, "source_changed", ctx.model.id, repair.target, version);
 			}
 			return;
 		}
-		if (!test) return;
+		if (!test) {
+			if (!calls.length)
+				record(
+					ctx,
+					verified?.version === version ? "final_version_verified" : "final_version_unverified",
+					ctx.model.id,
+					verified?.target,
+					version,
+				);
+			return;
+		}
 		if (!paired || call.name !== "run_tests" || call.id !== test.id || versionId(test.result.files) !== version) {
 			record(ctx, "unverified_test_snapshot", ctx.model.id, repair.target, version);
 			resetTask();
 			return;
 		}
 		const target = JSON.stringify([...new Set(test.result.targets)].sort());
+		if (test.result.status === "failed" && !expectedSuite && test.result.comparison?.complete)
+			expectedSuite = test.result.comparison;
+		const completePass =
+			test.result.comparison?.complete &&
+			(!expectedSuite || comparePytest(expectedSuite, test.result.comparison) === "improved");
+		verified =
+			test.result.status === "passed" && completePass && (!switchedTarget || switchedTarget === target)
+				? { target, version }
+				: undefined;
 		const decision = assessPytest(repair, test.result, version, target, hasRepair);
 		repair = decision.state;
 		if (test.result.status === "failed" || test.result.status === "passed") hasRepair = false;
+		const { state: _state, ...audit } = decision;
+		pi.appendEntry("ccr-pytest-decision", { ...audit, status: test.result.status, model: ctx.model.id });
 		record(ctx, decision.reason, ctx.model.id, target, version);
-		if (!decision.eligible) return;
-
+		const stopRepair = (reason: string) => {
+			closed = true;
+			pi.appendEntry("ccr-repair-closed", { reason, version, target });
+			record(ctx, reason, ctx.model?.id, target, version);
+			ctx.abort();
+		};
+		if (test.result.status !== "failed") {
+			retryAfter = undefined;
+			if (!test.result.canRunAgain) {
+				closed = true;
+				pi.appendEntry("ccr-repair-closed", { reason: "pytest_limit", version, target });
+			}
+			return;
+		}
+		retryAfter = { version, verificationMs: test.result.verificationMs ?? 30_000 };
+		if (!test.result.canRunAgain || decision.reason === "pytest_limit") return stopRepair("pytest_limit");
+		const check = (id: string) => {
+			const budget = checkBudget(pi, ctx, id, test.result.verificationMs ?? 30_000);
+			pi.appendEntry("ccr-repair-preflight", { ...budget, model: id, version, target, atomicReservation: false });
+			return budget;
+		};
+		if (!decision.eligible || upgraded || declined) {
+			const budget = check(ctx.model.id);
+			if (!budget.allowed) stopRepair(budget.reason);
+			return;
+		}
 		const model = ctx.scopedModels.find(
 			({ model }) =>
 				model.provider === provider &&
@@ -186,19 +251,31 @@ export function registerAdaptiveRouter(
 		)?.model;
 		if (!model || !ctx.hasUI || !ctx.signal || ctx.signal.aborted || ctx.hasPendingMessages()) {
 			record(ctx, "upgrade_unavailable", ctx.model.id, target, version);
+			const fallback = check(ctx.model.id);
+			if (!fallback.allowed) stopRepair(fallback.reason);
 			return;
 		}
+		const budget = check(model.id);
+		if (!budget.allowed) return stopRepair(budget.reason);
 		const promptEpoch = epoch;
 		const approved = await ctx.ui.confirm(
 			"CCR 切换到 DeepSeek Pro",
-			"两次代码修复后的 pytest 均失败。当前 DeepSeek Flash 已知会话用量为输入 " +
+			(decision.reason === "last_verification_opportunity"
+				? "只剩一次 pytest 验证机会。"
+				: "连续两个修复版本的 pytest 均失败。") +
+				"进展：" +
+				decision.progress +
+				"。当前 Flash 输入 " +
 				input +
 				"、输出 " +
 				output +
 				" Token。是否允许本会话接下来使用 Pro？",
 			{ signal: ctx.signal },
 		);
-		if (!active || epoch !== promptEpoch || ctx.signal.aborted || ctx.hasPendingMessages()) return;
+		if (!active || epoch !== promptEpoch || ctx.signal.aborted || ctx.hasPendingMessages()) {
+			record(ctx, "confirmation_invalidated", ctx.model?.id, target, version);
+			return;
+		}
 		const latest = readVersions();
 		if (!approved || !latest || versionId(latest) !== version) {
 			record(
@@ -208,9 +285,17 @@ export function registerAdaptiveRouter(
 				target,
 				version,
 			);
-			disable();
+			if (approved) {
+				stopRepair("source_changed_during_confirmation");
+			} else {
+				declined = true;
+				const fallback = check(ctx.model.id);
+				if (!fallback.allowed) stopRepair(fallback.reason);
+			}
 			return;
 		}
+		const confirmedBudget = check(model.id);
+		if (!confirmedBudget.allowed) return stopRepair(confirmedBudget.reason);
 		const failures = repair.failures;
 		try {
 			upgraded = await pi.setModel(model);
@@ -219,6 +304,8 @@ export function registerAdaptiveRouter(
 		}
 		// model_select invalidates previous evidence, including our own switch.
 		if (upgraded) {
+			versions = latest;
+			switchedTarget = target;
 			pi.appendEntry("ccr-adaptive", {
 				model: model.id,
 				failures,
@@ -234,7 +321,10 @@ export function registerAdaptiveRouter(
 		}
 	});
 	return (id, result) => {
-		if (active) evidence = { id, result };
+		if (active || upgraded) {
+			epoch++;
+			evidence = { id, result };
+		}
 	};
 }
 

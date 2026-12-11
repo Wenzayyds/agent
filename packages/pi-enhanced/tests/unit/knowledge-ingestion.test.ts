@@ -22,6 +22,11 @@ function prepare(source: string, version = 1, corpusId = "engineering") {
 }
 
 describe("Knowledge host import scope", () => {
+	it("imports an explicitly selected UTF-8 source file with indentation and source lines", async () => {
+		writeFileSync(join(root, "clamp.py"), "def clamp(x):\n    return max(0, x)\n");
+		const { chunks } = await prepare("clamp.py");
+		expect(chunks[0]).toMatchObject({ content: "def clamp(x):\n    return max(0, x)", lineStart: 1, lineEnd: 2 });
+	});
 	it("selects one file or an explicit directory and only walks nested folders on request", async () => {
 		mkdirSync(join(root, "api", "internal"), { recursive: true });
 		writeFileSync(join(root, "architecture.txt"), "Use the gateway.");

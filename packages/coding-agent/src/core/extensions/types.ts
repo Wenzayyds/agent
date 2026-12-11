@@ -918,6 +918,8 @@ export interface ModelRequestPolicyEvent {
 export interface ModelRequestPolicyResult {
 	messages: AgentMessage[];
 	beforeSend?: () => void;
+	/** Synchronous check of the provider payload after all request transforms. A failure cancels dispatch. */
+	checkPayload?: (payload: unknown, api: string) => void;
 	/** Source kinds covered by this policy, even when it has no request dependencies. */
 	handlesSources?: readonly string[];
 	isolateTransport?: boolean;
@@ -928,13 +930,15 @@ export interface ModelRequestPolicyResult {
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
 	payload: unknown;
+	/** Test an optional projection against this request's final-payload policy. */
+	acceptsPayload?: (candidate: unknown) => boolean;
 }
 
 /** Selects a request transport before payload hooks. A failure cancels the model request. */
 export interface ModelRequestFetchEvent {
 	type: "model_request_fetch";
 	model: Model<Api>;
-	beforeSend?: () => void;
+	beforeSend?: SimpleStreamOptions["beforeSend"];
 }
 
 /**
@@ -1678,7 +1682,10 @@ export interface ExtensionAPI {
 	): () => void;
 	on(
 		event: "model_request_fetch",
-		handler: ExtensionHandler<ModelRequestFetchEvent, typeof globalThis.fetch>,
+		handler: ExtensionHandler<ModelRequestFetchEvent, typeof globalThis.fetch & {
+			/** This transport calls beforeSend(actualPayload) immediately before forwarding to its provider. */
+			validatesFinalPayload?: true;
+		}>,
 	): () => void;
 	on(event: "before_provider_headers", handler: ExtensionHandler<BeforeProviderHeadersEvent>): () => void;
 	on(event: "after_provider_response", handler: ExtensionHandler<AfterProviderResponseEvent>): () => void;

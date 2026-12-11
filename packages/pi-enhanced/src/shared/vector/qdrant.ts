@@ -34,7 +34,7 @@ export interface VectorIndex<P extends object> {
 	delete(ids: readonly string[]): Promise<void>;
 	search(
 		vector: readonly number[],
-		options: { limit: number; filter?: VectorFilter },
+		options: { limit: number; offset?: number; filter?: VectorFilter },
 	): Promise<(IndexedPoint<P> & { score: number })[]>;
 	scroll(options?: {
 		limit?: number;
@@ -144,12 +144,13 @@ export class QdrantIndex<P extends object> implements VectorIndex<P> {
 			await this.write("POST", `${this.path}/points/delete?wait=true&ordering=strong`, { points: ids.map(pointId) });
 	}
 
-	async search(vector: readonly number[], options: { limit: number; filter?: VectorFilter }) {
+	async search(vector: readonly number[], options: { limit: number; offset?: number; filter?: VectorFilter }) {
 		this.checkVector(vector);
 		const limit = checkedInteger(options.limit, QDRANT_BATCH_LIMIT, "Qdrant limit");
 		const result = record(
 			await this.send("POST", `${this.path}/points/query`, {
 				query: vector,
+				offset: options.offset,
 				limit,
 				filter: options.filter,
 				with_payload: true,

@@ -1,6 +1,7 @@
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { loadSandboxConfig } from "../sandbox/config.ts";
-import { isPytestConfig } from "../sandbox/pytest.ts";
+import { isBudgetGatewayModel } from "../../benchmarks/real-agent/budget-gateway.ts";
+import { isMultiAgentPytestPolicy } from "./test-source.ts";
 import { runMultiLocal } from "./coordinator.ts";
 import { loadRoleModelOverrides } from "./model-config.ts";
 import type { MultiLocalRequest } from "./protocol.ts";
@@ -26,7 +27,7 @@ export default function multiLocal(pi: ExtensionAPI): void {
 				if (
 					!sandbox.enabled ||
 					!sandbox.trusted ||
-					!isPytestConfig(pytest) ||
+					!isMultiAgentPytestPolicy(pytest) ||
 					!/^http:\/\/127\.0\.0\.1:\d+$/u.test(baseUrl) ||
 					!apiKey
 				)
@@ -50,7 +51,9 @@ export default function multiLocal(pi: ExtensionAPI): void {
 					!request ||
 					typeof request !== "object" ||
 					(command[1] === "start" &&
-						("resume" in request || typeof request.goal !== "string" || typeof request.target !== "string"))
+						("resume" in request ||
+							typeof request.goal !== "string" ||
+							(!request.testSource && typeof request.target !== "string")))
 				)
 					throw new Error("MA1_REQUEST_DENIED");
 				const agentDir = getAgentDir();
@@ -72,6 +75,13 @@ export default function multiLocal(pi: ExtensionAPI): void {
 						pytest,
 						remoteTest,
 						roleModels,
+						upgrade: remoteTest ? undefined : upgradePolicy((msg) => ctx.ui.confirm("CCR Pro", msg)),
+						baselineRuns: process.env.PI_ENHANCED_MA_BASELINE_RUNS
+							? Number(process.env.PI_ENHANCED_MA_BASELINE_RUNS)
+							: undefined,
+						generationRequests: process.env.PI_ENHANCED_MA_GENERATION_REQUESTS
+							? Number(process.env.PI_ENHANCED_MA_GENERATION_REQUESTS)
+							: undefined,
 						signal: active.signal,
 						provider: {
 							apiKey,
@@ -80,17 +90,49 @@ export default function multiLocal(pi: ExtensionAPI): void {
 							pricing: { inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 },
 						},
 						onCheckpoint: (checkpoint, id) => {
+							if (process.env.PI_ENHANCED_DESKTOP_ATTACHMENTS === "1")
+								ctx.ui.setStatus(
+									"desktop-roles",
+									"Code Agent · 修改已选源码 / Test Agent · " +
+										(remoteTest ? "A2A" : "本地 Docker") +
+										" pytest\n最近恢复点：" +
+										checkpoint +
+										" · " +
+										id,
+								);
 							if (checkpoint === "initialized") ctx.ui.notify(`MA-1 task ${id}`, "info");
 						},
 					},
 					request,
 				);
+				if (process.env.PI_ENHANCED_DESKTOP_ATTACHMENTS === "1")
+					ctx.ui.setStatus(
+						"desktop-roles",
+						"Code Agent · " +
+							result.state.requests.code +
+							" 次 / Test Agent · " +
+							result.state.requests.test +
+							" 次\n任务：" +
+							result.task.task.goal +
+							" · " +
+							result.state.phase +
+							"\n恢复点：" +
+							(result.task.lastCheckpoint?.checkpointId ?? "尚未保存"),
+					);
 				ctx.ui.notify(
 					JSON.stringify({
 						taskId: result.task.task.taskId,
 						status: result.task.task.status,
 						reason: result.state.reason,
+						clarification: result.state.preparation?.question,
+						suiteId: result.state.preparation?.suite?.suiteId,
 						files: result.modifiedFiles,
+						filesKnown: result.modifiedFilesKnown,
+						receiptRevision: result.state.report?.receipt.patchHash,
+						nextAction:
+							result.task.task.status === "needs_reconciliation"
+								? `核对原工作区文件 ${result.state.editFiles.join(", ")} 的差异，在受控测试工具 run_tests 中运行已批准目标 ${result.state.target}，再人工复核结果。`
+								: undefined,
 						pytest: result.state.report?.receipt.status,
 						requests: result.budget?.requestsStarted,
 						tokens: result.budget?.actualTotalTokens,
@@ -99,10 +141,18 @@ export default function multiLocal(pi: ExtensionAPI): void {
 				);
 			} catch (error) {
 				const message = error instanceof Error ? error.message : "";
-				ctx.ui.notify(/^(MA[12]_|GATEWAY_|Usage:)/u.test(message) ? message : "MA1_EXECUTION_FAILED", "error");
+				ctx.ui.notify(/^(MA[12456]_|GATEWAY_|Usage:)/u.test(message) ? message : "MA1_EXECUTION_FAILED", "error");
 			} finally {
 				active = undefined;
 			}
 		},
 	});
+}
+
+function upgradePolicy(confirm: (reason: string) => Promise<boolean>) {
+	const value = process.env.PI_ENHANCED_MA_CCR_PRO;
+	if (!value) return;
+	const model: unknown = JSON.parse(value);
+	if (!isBudgetGatewayModel(model)) throw Error("MA5_CCR_MODEL_INVALID");
+	return { model, confirm };
 }

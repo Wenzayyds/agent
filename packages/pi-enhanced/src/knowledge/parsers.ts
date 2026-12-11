@@ -30,12 +30,54 @@ export async function parseDocument(bytes: Buffer, mimeType: DocumentMimeType): 
 			warnings: [],
 		};
 	}
-	const kind = mimeType === "application/pdf" ? "pdf" : mimeType === "text/html" ? "html" : "docx";
-	const result = await runDocling(kind, bytes);
+	const kind = mimeType.startsWith("image/")
+		? "image"
+		: mimeType === "application/pdf"
+			? "pdf"
+			: mimeType === "text/html"
+				? "html"
+				: "docx";
+	let result: Record<string, unknown>;
+	let usedOcr = false;
+	if (kind === "image") {
+		result = await runDocling("image", bytes, "all");
+		usedOcr = true;
+	} else {
+		try {
+			result = await runDocling(kind, bytes);
+		} catch (error) {
+			if (kind !== "pdf" || !(error instanceof KnowledgeDocumentError) || error.code !== "ocr-required") throw error;
+			try {
+				result = await runDocling(kind, bytes, "all");
+				usedOcr = true;
+			} catch (ocrError) {
+				if (ocrError instanceof KnowledgeDocumentError && ocrError.code === "parser-unavailable") throw error;
+				throw ocrError;
+			}
+		}
+		if (kind === "pdf" && !usedOcr && Array.isArray(result.warnings) && Array.isArray(result.pages)) {
+			const missing = result.warnings
+				.map(String)
+				.filter((w) => /^page-has-no-text:\d+$/u.test(w))
+				.map((w) => Number(w.split(":")[1]));
+			if (missing.length && missing.length <= 12) {
+				try {
+					const extra = await runDocling(kind, bytes, missing.join(","));
+					if (Array.isArray(extra.pages) && Array.isArray(extra.warnings)) {
+						result.pages = [...result.pages, ...extra.pages].sort((a, b) => a.pageNumber - b.pageNumber);
+						result.warnings = [...result.warnings, ...extra.warnings];
+						usedOcr = true;
+					}
+				} catch (error) {
+					if (!(error instanceof KnowledgeDocumentError)) throw error;
+				}
+			}
+		}
+	}
 	if (!Array.isArray(result.warnings) || !result.warnings.every((warning) => typeof warning === "string")) {
 		throw new KnowledgeDocumentError("parser-failed");
 	}
-	if (kind !== "pdf") {
+	if (kind !== "pdf" && kind !== "image") {
 		if (typeof result.markdown !== "string" || (result.title !== null && typeof result.title !== "string")) {
 			throw new KnowledgeDocumentError("parser-failed");
 		}
@@ -65,7 +107,7 @@ export async function parseDocument(bytes: Buffer, mimeType: DocumentMimeType): 
 		previousPage = page.pageNumber;
 		return parsePlainText(page.text, { pageNumber: page.pageNumber });
 	});
-	return { blocks, parserVersion: DOCLING_VERSION, warnings: result.warnings };
+	return { blocks, parserVersion: usedOcr ? "tesseract-5/knowledge-v1" : DOCLING_VERSION, warnings: result.warnings };
 }
 
 function decodeText(bytes: Buffer): string {
@@ -84,7 +126,11 @@ const workerErrors = new Set<DocumentErrorCode>([
 	"parser-unavailable",
 ]);
 
-async function runDocling(kind: "html" | "docx" | "pdf", bytes: Buffer): Promise<Record<string, unknown>> {
+async function runDocling(
+	kind: "html" | "docx" | "pdf" | "image",
+	bytes: Buffer,
+	ocrPages?: string,
+): Promise<Record<string, unknown>> {
 	const name = `pi-knowledge-parser-${randomUUID()}`;
 	const output = await new Promise<string>((resolve, reject) => {
 		const child = execFile(
@@ -108,8 +154,9 @@ async function runDocling(kind: "html" | "docx" | "pdf", bytes: Buffer): Promise
 				"--cpus=1",
 				"--pids-limit=64",
 				"--log-driver=none",
-				PARSER_IMAGE,
+				ocrPages ? "pi-enhanced-knowledge-ocr:1" : PARSER_IMAGE,
 				kind,
+				...(ocrPages ? [ocrPages] : []),
 			],
 			{ encoding: "utf8", windowsHide: true, timeout: 25_000, maxBuffer: MAX_OUTPUT_BYTES },
 			(error, stdout) => {

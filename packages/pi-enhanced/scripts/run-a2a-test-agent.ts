@@ -1,11 +1,11 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { startA2ATestServer } from "../src/multi-a2a/server.ts";
 import { loadSandboxConfig } from "../src/sandbox/config.ts";
-import { isPytestConfig } from "../src/sandbox/pytest.ts";
+import { isMultiAgentPytestPolicy } from "../src/multi-local/test-source.ts";
 
 try {
 	const pytest: unknown = JSON.parse(process.env.PI_ENHANCED_PYTEST_CONFIG_JSON ?? "null");
-	if (!isPytestConfig(pytest)) throw new Error("MA2_SERVER_CONFIG_INVALID");
+	if (!isMultiAgentPytestPolicy(pytest)) throw new Error("MA2_SERVER_CONFIG_INVALID");
 	const server = await startA2ATestServer({
 		port: Number(process.env.PI_ENHANCED_A2A_PORT ?? "8765"),
 		principalId: process.env.PI_ENHANCED_A2A_PRINCIPAL ?? "",

@@ -1414,6 +1414,7 @@ export class ExtensionRunner {
 		if (!this.hasHandlers("model_request_policy") && !required.size) return { messages };
 		const ctx = this.createContext();
 		const checks: (() => void)[] = [];
+		const payloadChecks: NonNullable<ModelRequestPolicyResult["checkPayload"]>[] = [];
 		const covered = new Set<string>();
 		let isolateTransport = false;
 		let provenance: ModelRequestPolicyResult["provenance"];
@@ -1429,6 +1430,7 @@ export class ExtensionRunner {
 				if (result.provenance) provenance = { ...provenance, ...result.provenance };
 				for (const source of result.handlesSources ?? []) covered.add(source);
 				if (result.beforeSend) checks.push(result.beforeSend);
+				if (result.checkPayload) payloadChecks.push(result.checkPayload);
 			}
 		}
 		for (const kind of required) {
@@ -1438,6 +1440,11 @@ export class ExtensionRunner {
 			messages,
 			isolateTransport,
 			provenance,
+			...(payloadChecks.length && {
+				checkPayload: (payload: unknown, api: string) => {
+					for (const check of payloadChecks) check(payload, api);
+				},
+			}),
 			...(checks.length > 0
 				? {
 						beforeSend: () => {
@@ -1448,8 +1455,31 @@ export class ExtensionRunner {
 		};
 	}
 
+	private readonly payloadChecks = new WeakMap<object, (candidate: unknown) => boolean>();
+
+	async withCheckedProviderPayload(payload: unknown, check: (candidate: unknown) => void, transform: () => unknown) {
+		if (!payload || typeof payload !== "object") throw new Error("Invalid protected provider payload");
+		check(payload);
+		this.payloadChecks.set(payload, (candidate) => {
+			try {
+				check(candidate);
+				return true;
+			} catch {
+				return false;
+			}
+		});
+		try {
+			const selected = (await transform()) ?? payload;
+			check(selected);
+			return selected;
+		} finally {
+			this.payloadChecks.delete(payload);
+		}
+	}
+
 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
 		const ctx = this.createContext();
+		const acceptsPayload = payload && typeof payload === "object" ? this.payloadChecks.get(payload) : undefined;
 		let currentPayload = payload;
 
 		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_provider_request")) {
@@ -1458,6 +1488,7 @@ export class ExtensionRunner {
 					const event: BeforeProviderRequestEvent = {
 						type: "before_provider_request",
 						payload: currentPayload,
+						...(acceptsPayload && { acceptsPayload }),
 					};
 					const handlerResult = await handler(event, ctx);
 					if (handlerResult !== undefined) {
@@ -1487,6 +1518,8 @@ export class ExtensionRunner {
 				const result = await handler(event, ctx);
 				if (result === undefined) continue;
 				if (typeof result !== "function") throw new Error("Invalid model request transport");
+				if (event.beforeSend?.requiresFinalPayload && !("validatesFinalPayload" in result && result.validatesFinalPayload === true))
+					throw new Error("Selected transport cannot validate the protected request payload");
 				if (transport) throw new Error("Multiple extensions selected a model request transport");
 				transport = result as typeof globalThis.fetch;
 			}

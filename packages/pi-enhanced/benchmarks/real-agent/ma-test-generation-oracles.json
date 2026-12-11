@@ -1,0 +1,22 @@
+{
+  "batch-count-provided": {
+    "reference": "def count_batches(n, size):\n    return (n + size - 1) // size\n",
+    "mutant": "def count_batches(n, size):\n    return n // size + 1 if n else 0\n",
+    "hiddenTests": "from app import count_batches\n\ndef test_contract():\n    assert count_batches(13, 5) == 3\n\ndef test_regression():\n    assert count_batches(0, 3) == 0 and count_batches(12, 3) == 4\n"
+  },
+  "overlap-empty": {
+    "reference": "def overlap_length(a,b,c,d):\n    return max(0,min(b,d)-max(a,c))\n",
+    "mutant": "def overlap_length(a,b,c,d):\n    return abs(min(b,d)-max(a,c))\n",
+    "hiddenTests": "from app import overlap_length\n\ndef test_contract():\n    assert overlap_length(2,5,7,11) == 0 and overlap_length(0,2,2,5) == 0\n\ndef test_regression():\n    assert overlap_length(-3,4,1,9) == 3\n"
+  },
+  "prefix-feature": {
+    "reference": "def drop_prefix(text,prefix):\n    return text[len(prefix):] if text.startswith(prefix) else text\n",
+    "mutant": "def drop_prefix(text,prefix):\n    return text.replace(prefix, \"\", 1) if prefix else text\n",
+    "hiddenTests": "from app import drop_prefix\n\ndef test_contract():\n    assert drop_prefix(\"ababX\",\"ab\") == \"abX\"\n\ndef test_regression():\n    assert drop_prefix(\"Mab\",\"ab\") == \"Mab\" and drop_prefix(\"abc\",\"\") == \"abc\"\n"
+  },
+  "stable-unique": {
+    "reference": "def unique(items):\n    return list(dict.fromkeys(items))\n",
+    "mutant": "def unique(items):\n    return list(dict.fromkeys(reversed(items)))[::-1]\n",
+    "hiddenTests": "from app import unique\n\ndef test_contract():\n    assert unique([5,2,5,4]) == [5,2,4]\n\ndef test_regression():\n    assert unique([]) == [] and unique([1,2]) == [1,2]\n"
+  }
+}

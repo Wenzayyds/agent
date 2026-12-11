@@ -165,7 +165,7 @@ describe("Batch F real model authorization and budget gate", () => {
 		).toThrow("EVAL_GATE_LOCAL_GATEWAY_MODEL_UNSUPPORTED");
 	});
 
-	it.each([[undefined, "standard", 25_000], ["economy", "economy", 20_000], ["premium", "premium", 30_000]])(
+	it.each([[undefined, "standard", 30_000], ["economy", "economy", 20_000], ["premium", "premium", 50_000]])(
 		"uses %s for the local Gateway with the other hard limits intact",
 		(budgetTier, expected, tokens) => {
 			const input = { ...valid, provider: "deepseek", model: "deepseek-flash", budgetEnforcement: "local_hard_gateway",

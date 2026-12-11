@@ -43,6 +43,10 @@ const channel = "pi-enhanced:sandbox:task-pytest-source";
 type Events = Pick<ExtensionAPI, "events">["events"];
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+export function pytestPatchHash(files: ReadonlyMap<string, string>): string {
+	return hash([...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+}
+
 export function taskPytestSource(events: Events, workspace: string): TaskPytestSource | undefined {
 	const matches: TaskPytestSource[] = [];
 	events.emit(channel, (source: TaskPytestSource) => {
@@ -64,8 +68,7 @@ export function createTaskPytestEvidence(config: SandboxConfig, policy: PytestCo
 		const file = target.split("::")[0]!;
 		const testHash = files.get(file);
 		if (!testHash || !(policy.tests.includes(file) || policy.tests.includes(target))) return undefined;
-		const entries = [...files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-		return { workspaceId, testHash, patchHash: hash(entries), policyHash };
+		return { workspaceId, testHash, patchHash: pytestPatchHash(files), policyHash };
 	};
 	const source: TaskPytestSource = {
 		workspace: config.workspace,
@@ -80,6 +83,7 @@ export function createTaskPytestEvidence(config: SandboxConfig, policy: PytestCo
 		},
 	};
 	return {
+		snapshot,
 		source,
 		receipt(
 			evidence: PytestEvidence,

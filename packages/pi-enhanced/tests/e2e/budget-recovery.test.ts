@@ -1,3 +1,4 @@
+import { assessRepairBudget, readRepairBudget } from "../../src/ccr/repair-budget.ts";
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -40,15 +41,15 @@ function fixture(upstreamBaseUrl: string, deadlineAt = Date.now() + 30_000): Bud
 	};
 }
 
-async function launch(options: BudgetGatewayOptions, resume = false, prepared = false) {
+async function launch(options: BudgetGatewayOptions, resume = false, prepared: boolean | "dispatch-permit" = false) {
 	const child = fork(fileURLToPath(new URL("../fixtures/budget-recovery-child.ts", import.meta.url)), [
 		JSON.stringify({ ...options, persistence: { ...options.persistence, mode: resume ? "resume" : "create" } }),
-		...(prepared ? ["prepared"] : []),
+		...(prepared ? [prepared === true ? "prepared" : prepared] : []),
 	], { execArgv: ["--experimental-strip-types"], stdio: ["ignore", "ignore", "inherit", "ipc"] });
 	children.add(child);
 	child.once("exit", () => children.delete(child));
 	const [message] = await once(child, "message");
-	return { child, ...(message as { url?: string; deadlineAt?: number; error?: string; status?: BudgetGatewayStatus; stage?: string }) };
+	return { child, ...(message as { url?: string; deadlineAt?: number; error?: string; status?: BudgetGatewayStatus; stage?: string; permit?: string }) };
 }
 
 async function terminate(child: ChildProcess): Promise<void> {
@@ -58,10 +59,10 @@ async function terminate(child: ChildProcess): Promise<void> {
 	await done;
 }
 
-function request(url: string) {
+function request(url: string, permit?: string) {
 	return fetch(url + "/v1/chat/completions", {
 		method: "POST",
-		headers: { Authorization: "Bearer fixture-client", "Content-Type": "application/json" },
+		headers: { Authorization: "Bearer fixture-client", "Content-Type": "application/json", ...(permit && { "x-pi-budget-permit": permit }) },
 		body: JSON.stringify({ model: "fixture", stream: true, messages: [{ role: "user", content: "check" }] }),
 	});
 }
@@ -204,12 +205,12 @@ it("preserves the admitted usage and deadline across an authorized tier change a
 			expect(first.status()).toMatchObject({
 				actualTotalTokens: before.actualTotalTokens, actualCostUsd: before.actualCostUsd,
 				requestsStarted: before.requestsStarted,
-				limits: { tier: "premium", maxTotalTokens: 30_000, maxRequests: 2, maxTotalCostUsd: 0.03 },
+				limits: { tier: "premium", maxTotalTokens: 50_000, maxRequests: 2, maxTotalCostUsd: 0.03 },
 			});
 			expect(first.deadlineAt).toBe(options.persistence!.deadlineAt);
 		} finally { await first.close(); }
 		expect((await launch(options, true)).error).toBe("GATEWAY_BUDGET_POLICY_MISMATCH");
-		const next = await launch({ ...options, limits: { ...options.limits, tier: "premium", maxTotalTokens: 30_000 } }, true);
+		const next = await launch({ ...options, limits: { ...options.limits, tier: "premium", maxTotalTokens: 50_000 } }, true);
 		expect(next.deadlineAt).toBe(options.persistence!.deadlineAt);
 		expect(next.status).toMatchObject({
 			actualTotalTokens: 120, requestsStarted: 1, actualCostUsd: 0.000054, limits: { tier: "premium" },
@@ -218,6 +219,25 @@ it("preserves the admitted usage and deadline across an authorized tier change a
 		expect(await (await request(next.url!)).json()).toEqual({ error: "GATEWAY_REQUEST_LIMIT" });
 	} finally { await close(stub.server); }
 }, 25_000);
+
+it.each([["standard", 25_000, 30_000], ["premium", 30_000, 50_000]] as const)(
+	"resumes the original %s cap until explicitly selecting the new cap", async (tier, oldLimit, newLimit) => {
+		const options = fixture("http://127.0.0.1:1");
+		options.limits = { ...options.limits, tier, maxTotalTokens: oldLimit };
+		const first = await startBudgetGateway(options);
+		await first.close();
+		const resume = { ...options, persistence: { ...options.persistence!, mode: "resume" as const } };
+		await expect(startBudgetGateway({ ...resume, limits: { ...options.limits, maxTotalTokens: newLimit } }))
+			.rejects.toThrow("GATEWAY_BUDGET_POLICY_MISMATCH");
+		const restored = await startBudgetGateway(resume);
+		try {
+			expect(restored.status().limits.maxTotalTokens).toBe(oldLimit);
+			restored.changeTier!(tier);
+			expect(restored.deadlineAt).toBe(first.deadlineAt);
+			expect(restored.status().limits).toEqual({ ...options.limits, maxTotalTokens: newLimit });
+		} finally { await restored.close(); }
+	},
+);
 
 it("refunds only a durable reservation that never crossed the dispatch boundary", async () => {
 	const options = fixture("http://127.0.0.1:32111");
@@ -467,7 +487,8 @@ it.each([
 }, 35_000);
 
 it.each([
-	{ limit: "tokens", budget: { tier: "standard" }, flashInput: 12_000, proPrompt: 11_000, denial: "GATEWAY_TOKEN_BUDGET" },
+	{ limit: "requests", budget: { maxRequests: 3 }, flashInput: 100, proPrompt: 10, denial: null },
+	{ limit: "tokens", budget: { tier: "standard" }, flashInput: 12_000, proPrompt: 16_000, denial: "GATEWAY_TOKEN_BUDGET" },
 	{ limit: "fee", budget: { tier: "premium", maxTotalCostUsd: 0.021 }, flashInput: 12_000, proPrompt: 9_500, denial: "GATEWAY_COST_BUDGET" },
 	{ limit: "deadline", budget: { timeoutMs: 1600 }, flashInput: 100, proPrompt: 10, denial: "GATEWAY_RUN_TIMEOUT" },
 ])("enforces the remaining CCR $limit limit after switching to Pro", async (scenario) => {
@@ -486,7 +507,9 @@ it.each([
 		);
 	});
 	const baseUrl = stub.url + "/v1";
+	const status = vi.fn();
 	const ctx = {
+		model: {provider:"local-ccr",api:"openai-completions",baseUrl,id:flash}, ui: {setStatus:status},
 		cwd: root, isProjectTrusted: () => true, isIdle: () => true,
 		sessionManager: { getSessionId: () => "ccr-limits", getEntries: () => [] },
 	};
@@ -494,15 +517,18 @@ it.each([
 		let handle: ((event: { model: { provider: string; api: string; baseUrl: string; id: string } }, ctx: unknown) =>
 			Promise<typeof fetch>) | undefined;
 		let shutdown: (() => Promise<void>) | undefined;
+		let refresh: ((event: unknown, context: typeof ctx)=>void) | undefined;
+		const events = createEventBus();
 		installSessionBudget({
-			events: createEventBus(),
+			events,
 			on: (name: string, handler: never) => {
+				if (name === "model_select") refresh = handler;
 				if (name === "model_request_fetch") handle = handler;
 				if (name === "session_shutdown") shutdown = handler;
 			},
 			registerCommand: () => {}, appendEntry: () => {},
 		} as never, root);
-		return { shutdown: () => shutdown!(), send: async (selected: string, model: string, size: number) => {
+		return { repair: (stage: "beforeEdit" | "afterEdit" = "beforeEdit") => readRepairBudget({events} as never, ctx as never, pro, 2000, stage), refresh: (id:string)=>refresh!({}, {...ctx,model:{...ctx.model,id}}), shutdown: () => shutdown!(), send: async (selected: string, model: string, size: number) => {
 			const fetchModel = await handle!({ model: { provider: "local-ccr", api: "openai-completions", baseUrl, id: selected } }, ctx);
 			return fetchModel(baseUrl + "/chat/completions", { method: "POST", body: JSON.stringify({
 				model, stream: true, max_tokens: 512, messages: [{ role: "user", content: "x".repeat(size) }],
@@ -519,6 +545,7 @@ it.each([
 	};
 	let managed: ReturnType<typeof manage> | undefined;
 	try {
+		vi.stubEnv("PI_ENHANCED_DESKTOP_ATTACHMENTS","1");
 		vi.stubEnv("PI_ENHANCED_CCR_BUDGET", JSON.stringify({ baseUrl, models: [flash, pro] }));
 		vi.stubEnv("PI_ENHANCED_CCR_BUDGET_KEY", "mock-upstream-key");
 		managed = manage();
@@ -530,6 +557,11 @@ it.each([
 		const response = await managed.send(flash, flash, scenario.flashInput);
 		expect(await response.text()).toContain("[DONE]");
 		const before = row();
+		managed.refresh("unmanaged");
+		expect(status).toHaveBeenLastCalledWith("desktop-budget","当前模型未启用 Gateway 硬预算");
+		managed.refresh(pro);
+		const remaining=before.status.limits.maxTotalTokens-before.status.committedTokenUpperBound-before.status.reservedTokens;
+		expect(status).toHaveBeenLastCalledWith("desktop-budget", expect.stringContaining(`剩余 ${remaining} tokens`));
 		// A denied dispatch reached reservation and still counts as a started request.
 		const started = scenario.limit === "tokens" ? 2 : 1;
 		expect(before.status).toMatchObject({ requestsStarted: started, actualTotalTokens: scenario.flashInput + 20 });
@@ -538,6 +570,25 @@ it.each([
 			managed = manage();
 		}
 		if (scenario.limit === "deadline") await delay(Math.max(0, before.deadlineAt - Date.now()) + 20);
+		const beforeCheck = row();
+		if (scenario.limit === "requests") {
+			expect(managed.repair()).toMatchObject({ allowed: false, reason: "budget_requests" });
+			const decision = managed.repair("afterEdit");
+			expect(decision).toMatchObject({ allowed: true, reason: "budget_available", remaining: { requests: 2 }, required: { requests: 2 } });
+			const price = {inputUsdPerMillion:1.32, outputUsdPerMillion:3.96};
+			for (const [delta, reason] of [
+				[{reservedTokens: decision.remaining!.tokens - decision.required!.tokens + 1}, "budget_tokens"],
+				[{reservedCostUsd: decision.remaining!.costUsd - decision.required!.costUsd + 0.000001}, "budget_cost"],
+			] as const) {
+				expect(assessRepairBudget({...beforeCheck.status, ...delta}, beforeCheck.deadlineAt, price, 2000, "afterEdit").reason).toBe(reason);
+			}
+			expect(row()).toEqual(beforeCheck);
+			expect(calls).toEqual([flash]);
+			return;
+		}
+		const check = managed.repair(scenario.limit === "fee" ? "afterEdit" : "beforeEdit");
+		expect(check).toMatchObject({ allowed: false, reason: { tokens: "budget_tokens", fee: "budget_cost", deadline: "budget_deadline" }[scenario.limit] });
+		expect(row()).toEqual(beforeCheck);
 		const denied = await managed.send(pro, pro, scenario.proPrompt);
 		expect(await denied.json()).toEqual({ error: scenario.denial });
 		expect(calls).toEqual([flash]);
@@ -549,3 +600,50 @@ it.each([
 		await close(stub.server);
 	}
 }, 20_000);
+
+it("rejects the previous process permit and settles a newly permitted request on the resumed ledger", async () => {
+	let calls = 0;
+	const stub = await startStubProvider((_body, response) => {
+		calls++;
+		response.writeHead(200, { "Content-Type": "text/event-stream" }).end(textSse("done", 100, 20));
+	});
+	try {
+		const options = fixture(stub.url);
+		const first = await launch(options, false, "dispatch-permit");
+		expect(first.permit).toBeTruthy();
+		expect(await (await request(first.url!, first.permit)).text()).toContain("[DONE]");
+		await terminate(first.child);
+
+		const resumed = await launch(options, true, "dispatch-permit");
+		expect(resumed.child.pid).not.toBe(first.child.pid);
+		expect(resumed.permit).toBeTruthy();
+		expect(resumed.permit).not.toBe(first.permit);
+		const denied = await request(resumed.url!, first.permit);
+		expect(denied.status).toBe(403);
+		expect(await denied.json()).toEqual({ error: "GATEWAY_DISPATCH_PERMIT_REQUIRED" });
+		expect(calls).toBe(1);
+		const live = once(resumed.child, "message");
+		resumed.child.send("status");
+		expect((await live)[0]).toMatchObject({ status: { requestAttempts: 2, requestsRejected: 1 } });
+		const durable = () => {
+			const db = new DatabaseSync(options.persistence!.databasePath, { readOnly: true });
+			try {
+				const row = db.prepare("SELECT body FROM gateway_budget_runs WHERE id=?").get(options.persistence!.id);
+				return JSON.parse(String(row?.body));
+			} finally { db.close(); }
+		};
+		expect(durable()).toMatchObject({
+			pending: [], status: { requestAttempts: 1, actualTotalTokens: 120, actualCostUsd: 0.000054,
+				requestsCompleted: 1, reservedTokens: 0, reservedCostUsd: 0 },
+		});
+		expect(await (await request(resumed.url!, resumed.permit)).text()).toContain("[DONE]");
+		expect(calls).toBe(2);
+		expect(durable()).toMatchObject({
+			pending: [], status: { requestAttempts: 3, actualTotalTokens: 240, requestsCompleted: 2,
+				actualCostUsd: 0.000108, reservedTokens: 0, reservedCostUsd: 0 },
+		});
+		await terminate(resumed.child);
+	} finally {
+		await close(stub.server);
+	}
+}, 25_000);

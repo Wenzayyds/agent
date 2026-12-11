@@ -16,8 +16,10 @@ async function main() {
 			strategy: { type: "string" },
 			model: { type: "string" },
 			check: { type: "boolean" },
+			mode: { type: "string" },
 		},
 	});
+	if (values.mode !== undefined && values.mode !== "rpc") throw new Error("仅支持 --mode rpc。");
 	const profiles = new Map([["search", flash], ["complex", pro]]);
 	const models = new Map([["flash", flash], ["pro", pro]]);
 	const profileModel = profiles.get(values.profile);
@@ -84,7 +86,7 @@ async function main() {
 		throw new Error("CCR 须只登记 Flash 和 Pro，请检查其 Provider 配置。");
 	}
 	const selection = values.model ? "显式选择" : strategy === "strong" ? "strong" : strategy === "auto" ? "auto/" + values.profile : values.profile;
-	console.log("CCR " + baseUrl + " · " + model + " · " + selection);
+	(values.mode === "rpc" ? console.error : console.log)("CCR " + baseUrl + " · " + model + " · " + selection);
 	if (values.check) return;
 
 	const adaptive = strategy === "auto" && values.model === undefined && model === flash;
@@ -100,7 +102,7 @@ async function main() {
 		"-e", fileURLToPath(new URL("../src/ccr/auto-extension.ts", import.meta.url)),
 	] : [];
 	const child = spawn(process.execPath, [
-		cli, "--offline", "--no-approve", "--provider", providerId, "--model", model,
+		cli, ...(values.mode === "rpc" ? ["--mode", "rpc"] : []), "--offline", "--no-approve", "--provider", providerId, "--model", model,
 		"--models", scoped, "--thinking", "off", ...isolated, "-e", budgetExtension,
 	], {
 		env: {
@@ -137,6 +139,6 @@ function readConfig(agentDir, file) {
 }
 
 main().catch((error) => {
-	console.error("CCR 启动检查失败。" + (error.code?.startsWith("ERR_PARSE_ARGS") ? "可用参数为 --strategy、--profile、--model 和 --check。" : error.message));
+	console.error("CCR 启动检查失败。" + (error.code?.startsWith("ERR_PARSE_ARGS") ? "可用参数为 --strategy、--profile、--model、--mode rpc 和 --check。" : error.message));
 	process.exitCode = 1;
 });

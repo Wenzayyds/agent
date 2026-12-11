@@ -180,7 +180,7 @@ export interface ProviderRequestOptions<TModel = Model<Api>> {
 	 */
 	onPayload?: (payload: unknown, model: TModel) => unknown | undefined | Promise<unknown | undefined>;
 	/** Synchronous disclosure check at each transport handoff, including retries. Throw to prevent dispatch. */
-	beforeSend?: () => void;
+	beforeSend?: ((payload?: unknown) => void) & { requiresFinalPayload?: boolean };
 	/**
 	 * Optional callback invoked after an HTTP response is received.
 	 */

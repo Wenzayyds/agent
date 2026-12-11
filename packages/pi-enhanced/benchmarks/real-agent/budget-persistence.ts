@@ -45,10 +45,15 @@ interface RecordBody {
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export function storedBudget(options: Pick<DurableBudgetOptions, "databasePath" | "id">): BudgetGatewayStatus | undefined {
+	return storedBudgetSnapshot(options)?.status;
+}
+
+export function storedBudgetSnapshot(options: Pick<DurableBudgetOptions, "databasePath" | "id">) {
 	const db = new DatabaseSync(options.databasePath, { readOnly: true, timeout: 1500 });
 	try {
 		if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gateway_budget_runs'").get()) return;
-		return readRecord(db, options.id)?.status;
+		const record = readRecord(db, options.id);
+		return record && { status: record.status, deadlineAt: record.deadlineAt };
 	} finally {
 		db.close();
 	}

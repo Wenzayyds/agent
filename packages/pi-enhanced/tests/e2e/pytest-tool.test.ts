@@ -95,6 +95,59 @@ it("blocks native edit when CCR auto has no trusted Sandbox", async () => {
 });
 
 describe.skipIf(!image)("isolated pytest", () => {
+	it("compares full item outcomes against the same pytest fixture and environment", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-pytest-test-"));
+		try {
+			writeFileSync(join(root, "conftest.py"), "# fixture version 1");
+			writeFileSync(join(root, "test_calc.py"), "def test_ok(): assert True\ndef test_bad(): assert 1 == 2\n");
+			const run = createPytestExecutor(sandboxConfigForTesting({ workspace: root }), policy(["conftest.py", "test_calc.py"]), false, true);
+			const observe = vi.fn();
+			for (let i = 0; i < 3; i++) {
+				if (i === 2) writeFileSync(join(root, "conftest.py"), "# fixture version 2");
+				expect((await run(["test_calc.py"], undefined, observe)).status).toBe("failed");
+			}
+			const [first, second, third] = observe.mock.calls.map(([receipt]) => receipt);
+			expect(first.comparison).toMatchObject({
+				complete: true, tests: ["test_calc.py::test_bad", "test_calc.py::test_ok"],
+				failures: { "test_calc.py::test_bad": expect.stringMatching(/^[a-f0-9]{64}$/u) },
+			});
+			expect(second.comparison).toEqual(first.comparison);
+			expect(third.comparison.scope).not.toBe(first.comparison.scope);
+			expect(second).toMatchObject({ remainingRuns: 1, verificationMs: 30_000 });
+			expect(second.remainingMs).toBeLessThan(first.remainingMs);
+		} finally { clean(root); }
+	}, 30_000);
+	it("preserves late stdout, explains collection errors and counts one failed item across phases", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-pytest-test-"));
+		try {
+			const run = createPytestExecutor(sandboxConfigForTesting({ workspace: root }), policy(["test_calc.py"]));
+			const file = join(root, "test_calc.py");
+			writeFileSync(file, "import atexit\natexit.register(lambda: print('x' * 9000 + 'stdout tail'))\ndef test_ok():\n    assert True\n");
+			const pass = await run(["test_calc.py"]);
+			expect(pass).toMatchObject({ status: "passed", passed: 1, failed: 0 });
+			expect(pass.output).toContain("stdout tail");
+			writeFileSync(file, "def test_syntax(:\n");
+			expect(await run(["test_calc.py"])).toMatchObject({ status: "unsupported", diagnostic: expect.stringContaining("SyntaxError") });
+			writeFileSync(file, "import pytest\n@pytest.fixture\ndef fixture():\n    yield\n    raise ValueError('cleanup')\ndef test_double(fixture):\n    assert False\n");
+			expect(await run(["test_calc.py"])).toMatchObject({ status: "failed", failed: 1, assertionFailuresOnly: false });
+		} finally { clean(root); }
+	}, 30_000);
+	it("keeps pytest counts and first failure evidence when unrelated output displaces the terminal summary", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-pytest-test-"));
+		try {
+			const run = createPytestExecutor(sandboxConfigForTesting({ workspace: root }), policy(["test_calc.py"]));
+			const file = join(root, "test_calc.py");
+			for (const [expression, assertion] of [["assert False", true], ["1 + 'x'", false]] as const) {
+				writeFileSync(file, "import os, atexit\natexit.register(os.write, 2, b'x' * 9000 + b'99 failed: unrelated')\n" +
+					"def test_problem():\n    " + expression + "\n");
+				const result = await run(["test_calc.py"]);
+				expect(result).toMatchObject({ status: "failed", failed: 1, assertionFailuresOnly: assertion });
+				expect(result.diagnostic).toContain("test_calc.py::test_problem");
+				expect(result.diagnostic).toContain(assertion ? "assert False" : "TypeError");
+				expect(result.diagnostic).not.toContain("unrelated");
+			}
+		} finally { clean(root); }
+	}, 30_000);
 	it("does not certify all-skipped or timed-out pytest, including misleading terminal text", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-pytest-test-"));
 		const file = join(root, "test_calc.py");
@@ -221,7 +274,7 @@ describe.skipIf(!image)("isolated pytest", () => {
 			git("add", "calc.py", "test_calc.py");
 			git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "fixture");
 			await harness.session.bindExtensions({});
-			const call = (name: string, args: Record<string, unknown>) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
+			const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 			const edit = (oldText: string, newText: string) => call("edit", { path: "calc.py", edits: [{ oldText, newText }] });
 			harness.setResponses([
 				call("run_tests", { targets: ["test_calc.py"] }),
@@ -332,10 +385,14 @@ describe.skipIf(!image)("isolated pytest", () => {
 			createSandboxExtension((cwd) => sandboxConfigForTesting({ workspace: cwd, runId: "pytest-loop" }), (value) => { broker = value; }, policy()),
 		] });
 		try {
+			const updates: string[] = [];
+			harness.session.subscribe(event => {
+				if (event.type === "tool_execution_update" && event.toolName === "run_tests") updates.push(event.partialResult.details.phase);
+			});
 			writeFileSync(join(harness.tempDir, "calc.py"), "def clamp(x):\n    return 0\n");
 			writeFileSync(join(harness.tempDir, "test_calc.py"), "from calc import clamp\ndef test_positive():\n    assert clamp(4) == 4\ndef test_negative():\n    assert clamp(-2) == 0\n");
 			await harness.session.bindExtensions({});
-			const call = (name: string, args: Record<string, unknown>) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
+			const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) => fauxAssistantMessage([fauxToolCall(name, args)], { stopReason: "toolUse" });
 			harness.setResponses([
 				call("read", { path: "calc.py" }), call("read", { path: "test_calc.py" }),
 				call("edit", { path: "calc.py", edits: [{ oldText: "return 0", newText: "return x" }] }),
@@ -346,18 +403,22 @@ describe.skipIf(!image)("isolated pytest", () => {
 			await harness.session.prompt("Fix clamp so negative values become zero and positive values are unchanged. Run the approved tests.");
 			const results = harness.session.messages.filter((m) => m.role === "toolResult" && m.toolName === "run_tests").map((m) => JSON.parse(getMessageText(m)));
 			expect(results).toHaveLength(2);
+			expect(updates).toEqual(["snapshot", "sandbox_ready", "start_requested", "snapshot", "sandbox_ready", "start_requested"]);
 			expect(results[0]).toMatchObject({ status: "failed", passed: 1, failed: 1, exitCode: 1 });
 			expect(results[0].output).toContain("test_negative");
 			expect(results[0].output).toContain("assert -2 == 0");
 			expect(results[1]).toMatchObject({ status: "passed", targets: ["test_calc.py"], passed: 2, failed: 0, exitCode: 0 });
 			expect(readFileSync(join(harness.tempDir, "calc.py"), "utf8")).toContain("max(0, x)");
+			for (const [index, result] of results.entries()) {
+				console.info(`pytest #${index + 1} (${result.status})\n${result.output.trim()}`);
+			}
 		} finally { broker?.stop(); harness.cleanup(); }
 	}, 60_000);
 
 	it.each([
 		{ mode: "approved", baseline: false, approve: true, confirm: true, usePro: true },
 		{ mode: "declined", baseline: false, approve: false, confirm: true, usePro: false },
-		{ mode: "spent", baseline: true, approve: true, confirm: false, usePro: false },
+		{ mode: "last", baseline: true, approve: true, confirm: true, usePro: true },
 		{ mode: "manual", baseline: false, approve: true, confirm: false, usePro: false },
 		{ mode: "strong", baseline: false, approve: true, confirm: false, usePro: false },
 	])("routes after real pytest feedback only with confirmation and a remaining call ($mode)", async (scenario) => {
@@ -369,7 +430,11 @@ describe.skipIf(!image)("isolated pytest", () => {
 		const harness = await createHarness({
 			provider: "local-ccr", models: [{ id: initial }, { id: other }],
 			...(scenario.mode === "manual" ? { allowedToolNames: ["edit", "run_tests"] } : { initialActiveToolNames: [] }),
-			extensionFactories: [createSandboxExtension(
+			extensionFactories: [(pi) => {
+				pi.events.on("pi-enhanced:ccr-repair-budget", claim => {
+					(claim as {reply(value: unknown): void}).reply({allowed:true, reason:"stub_budget_available"});
+				});
+			}, createSandboxExtension(
 				(cwd) => sandboxConfigForTesting({ workspace: cwd, runId: "ccr-adaptive" }),
 				(value) => { broker = value; }, policy(), scenario.mode !== "manual",
 			)],
@@ -387,15 +452,14 @@ describe.skipIf(!image)("isolated pytest", () => {
 			harness.setResponses([
 				...(scenario.baseline ? [test()] : []),
 				edit("return 0", "return 1"), test(),
-				(_context, _options, _state, model) => { expect(model.id).toBe(initial); return edit("return 1", "return 2"); },
-				test(),
+				...(!scenario.baseline ? [edit("return 1", "return 2"), test()] : []),
 				(context, _options, _state, model) => {
 					expect(model.id).toBe(scenario.usePro ? pro : initial);
 					const last = context.messages.at(-1);
 					const call = context.messages.at(-2);
 					expect(last).toMatchObject({ role: "toolResult", toolName: "run_tests" });
 					expect(call).toMatchObject({ role: "assistant", content: [expect.objectContaining({ id: last?.role === "toolResult" ? last.toolCallId : undefined })] });
-					return scenario.usePro ? edit("return 2", "return max(0, x)") : fauxAssistantMessage("Stopping.");
+					return scenario.usePro ? edit(scenario.baseline ? "return 1" : "return 2", "return max(0, x)") : fauxAssistantMessage("Stopping.");
 				},
 				...(scenario.usePro ? [test(), fauxAssistantMessage("Verified.")] : []),
 			]);
@@ -488,7 +552,7 @@ describe.skipIf(!image)("isolated pytest", () => {
 			expect(process.env.PI_ENHANCED_CCR_BUDGET_KEY).toBeUndefined();
 			({ session } = await createAgentSession({
 				cwd: root, agentDir, modelRuntime: getModelRuntime(registry), model: models[0]!,
-				settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(), noBuiltinTools: true,
+				settingsManager, resourceLoader, sessionManager: SessionManager.inMemory(), noTools: "builtin",
 			}));
 			let before: ReturnType<typeof ledger> | undefined;
 			const confirm = vi.fn(async () => { before = ledger(); return true; });
@@ -532,7 +596,7 @@ describe.skipIf(!image)("isolated pytest", () => {
 			expect(ledger()[0]?.status.denials.at(-1)).toMatchObject({ code: "GATEWAY_REQUEST_LIMIT", upstreamForwarded: false });
 		} finally {
 			if (session) {
-				await session.extensionRunner.emit({ type: "session_shutdown" });
+				await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 				session.dispose();
 			}
 			await broker?.stop();

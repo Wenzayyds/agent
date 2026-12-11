@@ -31,7 +31,7 @@ afterEach(async () => {
 });
 
 describe.skipIf(!existsSync(cli))("shared CLI task budget", () => {
-	it.each([[undefined, "standard", 25_000], ["economy", "economy", 20_000], ["premium", "premium", 30_000]] as const)(
+	it.each([[undefined, "standard", 30_000], ["economy", "economy", 20_000], ["premium", "premium", 50_000]] as const)(
 		"keeps %s in the native CLI ledger and controlled plan", async (selection, tier, limit) => {
 			const provider = await startProvider((body, response) => {
 				expect(body.max_tokens).toBeLessThanOrEqual(512);

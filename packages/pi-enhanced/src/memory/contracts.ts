@@ -249,7 +249,12 @@ export interface NewMemoryInput {
 	};
 }
 
+export const MAX_MEMORY_QUERY_LENGTH = 500;
+
 export interface ScopedSearchQuery {
+	/** Full question when retrying a shorter search term. */
+	originalQuestion?: string;
+	automatic?: boolean;
 	text: string;
 	types?: MemoryType[];
 	visibility?: MemoryVisibility;
@@ -339,6 +344,7 @@ export interface CoreMemoryWriteResult {
 export type ReadonlyMemoryQuery = Omit<ScopedSearchQuery, "statuses" | "lifecycles">;
 
 export interface ScopedMemoryReader {
+	searchEvidence?(query: ScopedSearchQuery, characterBudget: number, check?: () => void): ReturnType<typeof import("./evidence-tool.ts").searchEvidenceTool>;
 	visibility?(): Promise<MemoryVisibility>;
 	search(query: ReadonlyMemoryQuery): Promise<readonly MemoryRecord[]>;
 	get(id: string, visibility?: MemoryVisibility): Promise<MemoryRecord | null>;

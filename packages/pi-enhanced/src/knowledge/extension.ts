@@ -1,15 +1,14 @@
 import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { createProjectScope } from "../memory/project-scope.ts";
-import { createLocalEmbedding } from "../shared/embedding/e5.ts";
+import { registerChatAttachments } from "./chat-attachments.ts";
 import { runKnowledgeCommand } from "./commands.ts";
 import { type KnowledgeState, loadKnowledgeConfig } from "./config.ts";
 import { KnowledgeDocumentError } from "./contracts.ts";
+import { openKnowledgeService } from "./open-service.ts";
 import { projectKnowledgeRequest, registerKnowledgePageAccess } from "./request-policy.ts";
-import { createLocalKnowledgeReranker } from "./reranker.ts";
-import { errorCode, KnowledgeService, type KnowledgeVectors } from "./service.ts";
+import { errorCode, type KnowledgeService } from "./service.ts";
 import { isKnowledgeTool, registerKnowledgeTools, storeKnowledgeToolReferences } from "./tools.ts";
-import { KNOWLEDGE_COLLECTION, openDocumentIndex } from "./vector.ts";
 
 interface ActiveKnowledge {
 	service: KnowledgeService;
@@ -21,6 +20,10 @@ export function createKnowledgeExtension(options: { agentDir?: string } = {}): (
 	return (pi) => {
 		let state: KnowledgeState | "inactive" | "error" = "inactive";
 		let runtime: ActiveKnowledge | undefined;
+		const attachments =
+			process.env.PI_ENHANCED_DESKTOP_ATTACHMENTS === "1"
+				? registerChatAttachments(pi, options.agentDir ?? getAgentDir())
+				: undefined;
 		let generation = 0;
 		let lastError: string | undefined;
 		const stop = async () => {
@@ -47,41 +50,28 @@ export function createKnowledgeExtension(options: { agentDir?: string } = {}): (
 				lastError = undefined;
 				if (state !== "enabled") return;
 				const { projectId } = createProjectScope({ agentDir, cwd: ctx.cwd });
-				let vectors: KnowledgeVectors | undefined;
-				if (config.mode !== "lexical") {
-					const local = createLocalEmbedding();
-					vectors = {
-						...local,
-						collection: KNOWLEDGE_COLLECTION,
-						index: openDocumentIndex(config.qdrantEndpoint, local.embedding.model),
-					};
+				const active: ActiveKnowledge = {
+					service: await openKnowledgeService(
+						projectId,
+						join(agentDir, "pi-enhanced", "knowledge", "projects", projectId, "knowledge.sqlite3"),
+						config,
+					),
+					cwd: ctx.cwd,
+					sessionId: ctx.sessionManager.getSessionId(),
+				};
+				if (generation !== next) {
+					await active.service.close();
+					return;
 				}
-				try {
-					const active: ActiveKnowledge = {
-						service: new KnowledgeService({
-							projectId,
-							filename: join(agentDir, "pi-enhanced", "knowledge", "projects", projectId, "knowledge.sqlite3"),
-							mode: config.mode,
-							vectors,
-							reranker: config.rerank && config.mode === "hybrid" ? createLocalKnowledgeReranker() : undefined,
-							background: true,
-						}),
-						cwd: ctx.cwd,
-						sessionId: ctx.sessionManager.getSessionId(),
-					};
-					runtime = active;
-					registerKnowledgePageAccess(ctx, () => {
-						try {
-							return requireService(ctx, active);
-						} catch {
-							return undefined;
-						}
-					});
-					registerKnowledgeTools(pi, true, (executionContext) => requireService(executionContext, active));
-				} catch (error) {
-					await vectors?.close?.();
-					throw error;
-				}
+				runtime = active;
+				registerKnowledgePageAccess(ctx, () => {
+					try {
+						return requireService(ctx, active);
+					} catch {
+						return undefined;
+					}
+				});
+				registerKnowledgeTools(pi, true, (executionContext) => requireService(executionContext, active));
 			} catch (error) {
 				if (generation !== next) return;
 				await stop().catch(() => undefined);
@@ -101,15 +91,20 @@ export function createKnowledgeExtension(options: { agentDir?: string } = {}): (
 			}
 		});
 		pi.on("model_request_policy", (event, ctx) =>
-			projectKnowledgeRequest(event, ctx, () => {
-				const active = runtime;
-				if (!active) return;
-				try {
-					return requireService(ctx, active);
-				} catch {
-					return undefined;
-				}
-			}),
+			projectKnowledgeRequest(
+				event,
+				ctx,
+				() => {
+					const active = runtime;
+					if (!active) return;
+					try {
+						return requireService(ctx, active);
+					} catch {
+						return undefined;
+					}
+				},
+				attachments?.(ctx),
+			),
 		);
 		pi.registerCommand("enhanced-docs", {
 			description: "Manage project Knowledge with add, list, sync, remove and status",

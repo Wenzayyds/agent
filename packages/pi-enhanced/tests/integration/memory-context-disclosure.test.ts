@@ -14,7 +14,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { expect, it, vi } from "vitest";
+import { expect, it, type MockSettledResult, vi } from "vitest";
 import { AuthStorage } from "../../../coding-agent/src/core/auth-storage.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "../../../coding-agent/test/model-runtime-test-utils.ts";
 import { createTestUiContext } from "../../../coding-agent/test/suite/harness.ts";
@@ -30,9 +30,14 @@ import { independentContextResults } from "../../src/knowledge/request-policy.ts
 import { KnowledgeService } from "../../src/knowledge/service.ts";
 import { KNOWLEDGE_READ, KNOWLEDGE_SEARCH } from "../../src/knowledge/tools.ts";
 import type { MemoryRecord, MemoryScope } from "../../src/memory/contracts.ts";
-import { createMemoryExtension } from "../../src/memory/extension.ts";
+import { createEvidenceJudge } from "../../src/memory/evidence-judge.ts";
+import { createMemoryExtension, type MemoryExtensionOptions } from "../../src/memory/extension.ts";
 import { createProjectScope } from "../../src/memory/project-scope.ts";
 import { openMemoryService } from "../../src/memory/service.ts";
+import { SemanticSearchAdapter } from "../../src/memory/semantic-search-adapter.ts";
+import { MemoryVectorSync } from "../../src/memory/vector-sync.ts";
+import { QdrantVectorIndex } from "../../src/memory/qdrant-vector-index.ts";
+import { MULTILINGUAL_E5_SMALL } from "../../src/shared/embedding/e5.ts";
 import { ENHANCED_CONFIG_FILE } from "../../src/shared/config.ts";
 import { createTaskManagerExtension } from "../../src/task-manager/extension.ts";
 import { createKnowledgeTestRoot, expectIndexedDocument, setDocumentAccess } from "../fixtures/knowledge.ts";
@@ -136,6 +141,7 @@ async function openSession(
 	requestBudget?: AgentBudgetWorkflow,
 	managedBudget = false,
 	ccr = false,
+	evidenceOptions?: Pick<MemoryExtensionOptions, "onEvidenceTrace" | "evidenceJudgeFactory">,
 ) {
 	const agentDir = join(root, "a");
 	const settingsManager = SettingsManager.inMemory({
@@ -153,7 +159,7 @@ async function openSession(
 			createTaskManagerExtension({ agentDir }),
 			...(loadDisclosurePolicies
 				? [
-						createMemoryExtension({ agentDir }),
+						createMemoryExtension({ agentDir, ...evidenceOptions }),
 						createKnowledgeExtension({ agentDir }),
 						createContextExtension({ agentDir, requestBudget, ...(managedBudget ? { budgetProvider: {
 							provider: "qa-knowledge", model: "local-history-fixture", baseUrl,
@@ -223,6 +229,7 @@ async function createFixture(
 	deduplicateReads = false,
 	managedBudget = false,
 	extraTools: string[] = [],
+ periodic = false,
 ) {
 	const root = createKnowledgeTestRoot("pi-kh-");
 	const agentDir = join(root, "a");
@@ -243,7 +250,7 @@ async function createFixture(
 					mode: "select",
 					compaction: { enabled: true },
 					toolOutput: { enabled: true, offload: true, maximumTextCharacters, deduplicateReads },
-					memoryInjection: { enabled: true },
+					memoryInjection: { enabled: true, ...(periodic && {judgeEvidence:true, periodRounds:1, maximumPeriodicQueries:1}) },
 					taskInjection: { enabled: true },
 				},
 			},
@@ -313,8 +320,304 @@ async function createFixture(
 }
 
 const MEMORY = "qa_revoked_memory_71d837e4";
+
+async function addEvidenceFact(
+	root: string,
+	store: Awaited<ReturnType<typeof openMemoryService>>,
+	ref: string,
+	content: string,
+	scope: MemoryScope = { kind: "project" },
+	subjectKey?: string,
+) {
+	writeFileSync(join(root, ref), content);
+	const draft = await store.saveCandidate({
+		kind: "fact", scope, content, source: { type: "file", ref }, ...(subjectKey && { metadata: { subjectKey } }),
+	});
+	return store.verifyFileFact(draft.id, { relativePath: ref, exactExcerpt: content }, draft.revision);
+}
+
+it.each(["current", "during-judgment", "before-dispatch", "metadata-revision", "tight-budget"] as const)("selects evidence through the explicit tool with a %s source", async (stage) => {
+	const root = createKnowledgeTestRoot("pi-evidence-tool-");
+	const agentDir = join(root, "a");
+	mkdirSync(agentDir);
+	const model = new LoopbackModel();
+	const secret = "/home/qa-private-35872291/work";
+	const quote = stage === "tight-budget" ? "Check the inspection label. ".repeat(14).trim() : "Use a ladder for inspection.";
+	const term = "inspectionPolicy";
+	const store = await openMemoryService(createProjectScope({ cwd: root, agentDir }));
+	let session: OpenSession["session"] | undefined;
+	try {
+		const baseUrl = await model.start();
+		writeFileSync(join(agentDir, ENHANCED_CONFIG_FILE), JSON.stringify({ modules: {
+			memory: { enabled: true, intelligence: { mode: "lexical" }, evidenceSelection: { mode: "judge", endpoint: "session", model: "local-history-fixture" } },
+			context: { enabled: true, memoryInjection: { enabled: false },
+				...(stage === "tight-budget" && { toolOutput:{enabled:true,offload:false,maximumTextCharacters:500} }) },
+		} }));
+		const current = await addEvidenceFact(root, store, "current.txt", `${term}: ${quote} Path: ${secret}`);
+		await addEvidenceFact(root, store, "obsolete.txt", term + " obsolete-marker");
+		await addEvidenceFact(root, store, "private.txt", term + " private-marker", { kind: "session", id: "other-session" });
+		writeFileSync(join(root, "obsolete.txt"), "Source replaced.");
+		let toolText = "";
+		({ session } = await openSession(root, baseUrl, SessionManager.inMemory(root), (pi) => {
+			pi.on("tool_result", async (e) => {
+				if (e.toolName !== MEMORY_TOOL) return;
+				toolText = JSON.stringify(e.content);
+				if (stage === "before-dispatch") writeFileSync(join(root, "current.txt"), "Source withdrawn.");
+				if (stage === "metadata-revision") await store.updateMetadata(current.id,current.revision,{tags:["changed"]});
+			});
+		}, "openai-completions", true, [], undefined, true));
+		model.replies.push(toolCallSse(MEMORY_TOOL, { query: term, kind: "fact" }, 12, 1), () => {
+			if (stage === "during-judgment") writeFileSync(join(root, "current.txt"), "Source withdrawn.");
+			return { status: 200, body: textSse(JSON.stringify({ rows: [[0, current.revision, [["direct_support", quote]]]] }), 15, 6) };
+		}, textSse("Done.", 5, 1));
+		await session.prompt(term);
+		expect(model.requests).toHaveLength(3);
+		const payload = model.requests[1].toString();
+		expect(JSON.parse(payload).response_format).toEqual({ type: "json_object" });
+		expect(payload).toContain(quote);
+		for (const hidden of [secret, "obsolete-marker", "private-marker"]) expect(payload).not.toContain(hidden);
+		expect(markerBytes(model.requests, secret)).toBe(0);
+		const toolBody = lastToolText(model.requests);
+		if (stage === "current") {
+			expect(JSON.parse(toolBody)).toMatchObject({ status: "judged", cells: [{ candidateId: current.id, revision: current.revision, quote }] });
+			expect(toolBody).not.toContain("Path:");
+		} else if (stage === "tight-budget") {
+			expect(toolText).toContain(quote);
+			expect(toolBody.length).toBeLessThanOrEqual(500);
+			expect(JSON.parse(toolBody)).toMatchObject({ cells:[], coverage:[{status:"missing"}] });
+		} else {
+			if (stage !== "during-judgment") expect(toolText).toContain(quote);
+			expect(toolBody).not.toContain(quote);
+		}
+	} finally {
+		if (session) { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); session.dispose(); }
+		await model.close();
+		await store.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it.each(["empty HTTP body", "empty content", "invalid JSON", "length truncation", "schema mismatch", "automatic valid", "automatic invalid", "automatic revoked", "periodic valid"] as const)(
+	"fails closed on %s from a budgeted evidence Judge in the final model HTTP request",
+	async (fault) => {
+		const root = createKnowledgeTestRoot("pi-evidence-failure-");
+		const agentDir = join(root, "a");
+		mkdirSync(agentDir);
+		const periodic = fault === "periodic valid";
+		const automatic = periodic || fault.startsWith("automatic");
+		const upstream = new LoopbackModel();
+		const model = new LoopbackModel();
+		const store = await openMemoryService(createProjectScope({ cwd: root, agentDir }));
+		let gateway: Awaited<ReturnType<typeof startBudgetGateway>> | undefined;
+		let opened: OpenSession | undefined;
+		try {
+			const modelId = "local-evidence-fixture";
+			const clientToken = "fixture-only";
+			gateway = await startBudgetGateway({
+				runId: "evidence-failure",
+				upstreamBaseUrl: await upstream.start(),
+				upstreamApiKey: "loopback-stub",
+				clientToken,
+				adminToken: "fixture-admin",
+				allowedModel: modelId,
+				limits: {
+					maxRequests: periodic ? 3 : 1, maxConcurrency: 1, maxTotalTokens: 20_000, maxTotalCostUsd: 1,
+					maxRequestBytes: 40_000, maxOutputTokensPerRequest: 1500, requestTimeoutMs: 3_000,
+				},
+				pricing: { inputUsdPerMillion: 0, outputUsdPerMillion: 0 },
+			});
+			writeFileSync(join(agentDir, ENHANCED_CONFIG_FILE), JSON.stringify({ modules: {
+				memory: { enabled: true, intelligence: { mode: "lexical" }, evidenceSelection: {
+					mode: "judge", endpoint: gateway.url, model: modelId,
+				} },
+				context: { enabled: true, memoryInjection: { enabled: automatic, judgeEvidence: automatic, ...(periodic && {periodRounds:1}) } },
+				"task-manager": { enabled: true },
+			} }));
+			const manager = SessionManager.inMemory(root);
+			const judgedIds: string[][] = [];
+			opened = await openSession(root, await model.start(), manager, undefined, "openai-completions", true, [],
+				undefined, false, false, {
+					evidenceJudgeFactory: (options) => createEvidenceJudge({ ...options, gateway: { clientToken } }),
+					onEvidenceTrace: (trace) => judgedIds.push(trace.judgedIds),
+				});
+			const taskId = await activeTask(opened, periodic ? "inspectionPolicy" : undefined);
+			const taskScope: MemoryScope = { kind: "task", id: taskId };
+			const query = periodic ? "inspectionPolicy running Inspect read completed" : "inspectionPolicy";
+			const quote = "qa_inspection_current_7580";
+			const add = (name: string, marker: string, scope?: MemoryScope, subject?: string) =>
+				addEvidenceFact(root, store, name + ".txt", query + " " + marker, scope, subject);
+			const allowed = await add("current", quote);
+			const revoked = await add("revoked", "qa_inspection_withdrawn_31dc");
+			await store.review(revoked.id, "mark_stale", revoked.revision, "Source withdrawn.");
+			const excluded = [
+				revoked,
+				await add("outside", "qa_inspection_outside_8a97", { kind: "task", id: "other-task" }),
+				await add("first", "qa_inspection_first_c303", taskScope, "inspection-mode"),
+				await add("second", "qa_inspection_second_5524", taskScope, "inspection-mode"),
+			];
+			const visibility = { taskId, sessionId: manager.getSessionId() };
+			expect((await store.getVisible(allowed.id, visibility))?.id).toBe(allowed.id);
+			for (const row of excluded) expect(await store.getVisible(row.id, visibility)).toBeNull();
+
+			const initial = periodic ? await addEvidenceFact(root, store, "initial.txt", "initialPolicy initial_4711") : undefined;
+			if (initial) upstream.replies.push(textSse(JSON.stringify({rows:[[0,initial.revision,[["direct_support","initial_4711"]]]]}),15,6));
+			const valid = JSON.stringify({ rows: [[0, allowed.revision, [["direct_support", quote]]]] });
+			const malformed = {
+				"periodic valid": textSse(valid, 15, 6),
+				"automatic valid": textSse(valid, 15, 6),
+				"automatic invalid": textSse("invalid", 15, 6),
+				"automatic revoked": textSse(valid, 15, 6),
+				"empty HTTP body": "",
+				"empty content": textSse("", 15, 6),
+				"invalid JSON": textSse(quote + " is not JSON", 15, 6),
+				"length truncation": textSse(valid, 15, 6).replace('"finish_reason":"stop"', '"finish_reason":"length"'),
+				"schema mismatch": textSse(JSON.stringify({ rows: [{ quote }] }), 15, 6),
+			};
+			upstream.replies.push(async () => {
+				if (fault === "automatic revoked") await store.review(allowed.id, "mark_stale", allowed.revision, "Source withdrawn.");
+				return { status: 200, body: malformed[fault] };
+			});
+			if (periodic) { writeFileSync(join(root,"work.txt"),"work in progress"); model.replies.push(toolCallSse("read", {path:"work.txt"}, 74, 1)); }
+			if (automatic) model.replies.push(textSse("Done.", 5, 1));
+			else model.replies.push(toolCallSse(MEMORY_TOOL, { query }, 12, 1), textSse("Done.", 5, 1));
+			await opened.session.prompt(periodic ? "initialPolicy" : query);
+
+
+            if (periodic && initial) {
+				const later = await addEvidenceFact(root,store,"later.txt","laterPolicy second_4712");
+                upstream.replies.push(textSse(JSON.stringify({rows:[[0,later.revision,[["direct_support","second_4712"]]]]}),15,6));
+				model.replies.push(textSse("Done.",5,1));
+				await opened.session.prompt("laterPolicy");
+                expect(markerBytes(model.requests.slice(-1),"second_4712")).toBeGreaterThan(0);
+			}
+			const ledger = gateway.status();
+			expect(ledger).toMatchObject({ requestsStarted: periodic ? 3 : 1, requestsRejected: 0 });
+			if (fault === "empty HTTP body") {
+				expect(ledger).toMatchObject({
+					state: "failed_closed", requestOutcomes: [{ receivedBytes: 0, usageSeen: false }],
+				});
+			} else {
+				expect(ledger.actualTotalTokens).toBe(periodic ? 63 : 21);
+			}
+			expect(upstream.requests).toHaveLength(periodic ? 3 : 1);
+			if (!automatic) expect(judgedIds).toEqual([[allowed.id]]);
+			if (periodic) { expect(markerBytes(model.requests.slice(0,1), "initial_4711")).toBeGreaterThan(0); expect(markerBytes(model.requests.slice(0,1), quote)).toBe(0); }
+			const judgeInput = JSON.parse(JSON.parse(upstream.requests[periodic ? 1 : 0].toString()).messages[1].content);
+			expect(judgeInput.candidates).toEqual([{ index: 0, revision: allowed.revision, content: allowed.content }]);
+			expect(model.requests).toHaveLength(periodic ? 3 : automatic ? 1 : 2);
+			for (const row of excluded) {
+				for (const needle of [row.id, row.content.slice(query.length + 1)]) {
+					expect(markerBytes([...upstream.requests, ...model.requests], needle)).toBe(0);
+				}
+			}
+			if (automatic) {
+				expect(markerBytes(model.requests, quote) > 0).toBe(periodic || fault === "automatic valid");
+				expect(markerBytes(model.requests, allowed.content)).toBe(0);
+				return;
+			}
+			expect(markerBytes(model.requests, allowed.id)).toBe(0);
+			expect(markerBytes(model.requests, quote)).toBe(0);
+			const messages = JSON.parse(model.requests[1].toString()).messages;
+			const results = messages.filter((m: { role: string; tool_call_id?: string }) =>
+				m.role === "tool" && m.tool_call_id === `call-${MEMORY_TOOL}-12`);
+			expect(results).toHaveLength(1);
+			expect(JSON.parse(results[0].content)).toEqual({
+				status: "degraded", reason: "invalid-response", coverage: [{ needId: "n1", status: "unassessed" }], cells: [],
+			});
+		} finally {
+			if (opened) {
+				await opened.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+				opened.session.dispose();
+			}
+			await gateway?.close();
+			await upstream.close();
+			await model.close();
+			await store.close();
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+);
+
 const SAFE_PAGE = "qa_independent_page_97e28";
 const MEMORY_TOOL = "enhanced_memory_search";
+
+it.runIf(process.env.PI_MEMORY_DEFAULT_RECALL_E2E === "1")("recalls verified English evidence for a Chinese prompt through trusted defaults and suppresses revoked HTTP bytes", async () => {
+	const root = createKnowledgeTestRoot("pi-default-recall-");
+	const scope = createProjectScope({ cwd: root, agentDir: join(root, "a") });
+	const service = await openMemoryService(scope);
+	const model = new LoopbackModel();
+	const baseUrl = await model.start();
+	const index = new QdrantVectorIndex({ model: MULTILINGUAL_E5_SMALL });
+	const marker = "qa_default_recall_c42";
+	const query = "上线之前需要谁批准？";
+	const path = "release.txt";
+	const content = "The release manager must approve production deployments. " + marker;
+	let session: Awaited<ReturnType<typeof openSession>> | undefined;
+	try {
+		writeFileSync(join(root, path), content);
+		const clock = vi.spyOn(Date,"now").mockReturnValue(Date.now() - 180 * 86400000);
+		const verified = await (async () => {
+			try {
+				const candidate = await service.saveCandidate({kind:"fact",content,source:{type:"file",ref:path}});
+				return await service.verifyFileFact(candidate.id,{relativePath:path,exactExcerpt:content},candidate.revision);
+			} finally { clock.mockRestore(); }
+		})();
+		const factIds = [verified.id];
+		for (const [i,other] of ["Cache eviction uses TTL.","Metrics are exported hourly.","Traces are sampled locally.","Search uses embeddings.","Tests use a temporary database.","Retry with a short delay.","Use separate worker sessions.","Sanitize log output."].entries()) {
+			const file=i+".txt";writeFileSync(join(root,file),other);
+			const candidate=await service.saveCandidate({kind:"fact",content:other,source:{type:"file",ref:file}});
+			await service.verifyFileFact(candidate.id,{relativePath:file,exactExcerpt:other},candidate.revision);
+			factIds.push(candidate.id);
+		}
+		expect(await service.search({ text: query })).toEqual([]);
+		session = await openSession(root, baseUrl, SessionManager.inMemory(root));
+		expect(session.session.extensionRunner.getActiveTools()).toContain(MEMORY_TOOL);
+		model.replies.push(textSse("OK", 8, 1));
+		await session.session.prompt(query);
+		await session.session.prompt("/enhanced-memory-status");
+		const db = new DatabaseSync(scope.databasePath, { readOnly: true });
+		try {
+			const jobs = db.prepare("SELECT attempts,error_code FROM memory_vector_jobs WHERE memory_id=?").all(verified.id);
+			expect(await index.get(scope.projectId, [{ memoryId: verified.id, revision: verified.revision }]), JSON.stringify({status: session.notes.at(-1), jobs})).toHaveLength(1);
+		} finally { db.close(); }
+		expect(model.requests).toHaveLength(1);
+		expect(markerBytes(model.requests, marker)).toBeGreaterThan(0);
+		recordWire("default-semantic-recall", model.requests, { markerBytes: markerBytes(model.requests, marker) });
+		writeFileSync(join(root, path), "Source withdrawn.");
+		model.replies.push(textSse("OK", 8, 1));
+		await session.session.prompt(query);
+		expect(model.requests).toHaveLength(2);
+		expect(markerBytes(model.requests.slice(1), marker)).toBe(0);
+		recordWire("default-semantic-withdrawn", model.requests.slice(1), { markerBytes: 0 });
+		const preference = await service.saveCandidate({kind:"decision",type:"preference",content:"language",source:{type:"user",ref:"owner"},metadata:{subjectKey:"language"},data:{value:"pref_wire_45"}});
+		await service.confirmByUser(preference.id,preference.revision,{hasUI:true,ui:{confirm:async()=>true},sessionManager:{getSessionId:()=>"owner"}} as unknown as Parameters<typeof service.confirmByUser>[2]);
+		model.replies.push(textSse("OK",8,1));
+		await session.session.prompt("language");
+		expect(markerBytes(model.requests.slice(2),"pref_wire_45")).toBeGreaterThan(0);
+		const fresh = await openSession(root,baseUrl,SessionManager.inMemory(root));
+		try {
+			model.replies.push(textSse("OK",8,1));
+			await fresh.session.prompt("清炒藕片怎样才能保持脆嫩？");
+			const requests = model.requests.slice(3);
+			expect(requests).toHaveLength(1);
+			for(const id of [...factIds,preference.id]) expect(markerBytes(requests,id)).toBe(0);
+			recordWire("unanswered-memory-query",requests,{memoryIdBytes:0});
+		} finally {
+			await fresh.session.extensionRunner.emit({type:"session_shutdown",reason:"quit"});
+			fresh.session.dispose();
+		}
+	} finally {
+		if (session) {
+			await session.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.session.dispose();
+		}
+		await model.close();
+		await service.close();
+		const { points } = await index.list(scope.projectId);
+		if (points.length) await index.remove(scope.projectId, points);
+		rmSync(root, { recursive: true, force: true });
+	}
+}, 90_000);
 
 it("remembers a project fact only from a successful document read and withholds it from HTTP after revocation", async () => {
 	await withFixture(async (f) => {
@@ -540,12 +843,12 @@ async function invoke(session: Pick<OpenSession, "session" | "notes">, name: str
 	return JSON.parse(session.notes.at(-1)!);
 }
 
-async function activeTask(f: Fixture) {
+async function activeTask(f: Pick<Fixture, "session" | "notes">, goal = "Check deployment references") {
 	const created = await invoke(
 		f,
 		"enhanced-task-create",
 		JSON.stringify({
-			goal: "Check deployment references",
+			goal,
 			steps: [{ stepId: "inspect", title: "Inspect", expectedOutcome: "Observe source" }],
 		}),
 	);
@@ -1529,3 +1832,281 @@ it("withholds both sides of a Dream conflict from injection, Memory tools and HT
 		}),
 	);
 }, 90000);
+
+it.runIf(process.env.PI_MEMORY_DEFAULT_RECALL_E2E === "1").each(["regression", "holdout", "release", "retest", "review"])(
+	"measures recall in isolated HTTP requests on the frozen %s set",
+	async (split) => {
+		const data = JSON.parse(
+			readFileSync(new URL(`../../benchmarks/memory-v3/recall-${split}.json`, import.meta.url), "utf8"),
+		) as {
+			corpus: [string, string][];
+			positive: [string, string, string | string[]][];
+			far: [string, string][];
+			near: [string, string][];
+			combined?: [string, string[]];
+		};
+		const root = createKnowledgeTestRoot("pi-recall-regression-");
+		const scope = createProjectScope({ cwd: root, agentDir: join(root, "a") });
+		const store = await openMemoryService(scope);
+		const model = new LoopbackModel();
+		const url = await model.start();
+		const manager = SessionManager.inMemory(root);
+		const toolStart = vi.fn();
+		const toolEnd = vi.fn();
+		const { session } = await openSession(root, url, manager, (pi) => {
+			pi.on("tool_call", (event) => {
+				if (event.toolName === MEMORY_TOOL) toolStart();
+			});
+			pi.on("tool_result", (event) => {
+				if (event.toolName === MEMORY_TOOL) toolEnd();
+			});
+		});
+		const index = new QdrantVectorIndex({ model: MULTILINGUAL_E5_SMALL });
+		let first: string | undefined;
+		const vectorSearch = vi.spyOn(MemoryVectorSync.prototype, "search");
+		const filtered = vi.spyOn(MemoryVectorSync.prototype, "supportedForInjection");
+		const ids = new Map<string, string>();
+		const mergedSearch = vi.spyOn(SemanticSearchAdapter.prototype, "search");
+		const contents = new Map<string, string>();
+		const summary = () => ({
+			positiveExact: 0,
+			partialOrMixed: 0,
+			wrongOnly: 0,
+			emptyPositive: 0,
+			nearInjected: 0,
+			farInjected: 0,
+		});
+		const counts = { auto: summary(), tool: summary() };
+		async function remember(key: string, content: string) {
+			const ref = key + ".md";
+			writeFileSync(join(root, ref), content);
+			const draft = await store.saveCandidate({ kind: "fact", content, source: { type: "file", ref } });
+			const verified = await store.verifyFileFact(
+				draft.id,
+				{ relativePath: ref, exactExcerpt: content },
+				draft.revision,
+			);
+			ids.set(key, verified.id);
+			contents.set(key, content);
+		}
+		function keysIn(body: string) {
+			return [...contents]
+				.filter(([, content]) => body.includes(content))
+				.sort((a, b) => body.indexOf(a[1]) - body.indexOf(b[1]))
+				.map(([key]) => key);
+		}
+		async function check(
+			key: string,
+			question: string,
+			expected: string[],
+			query = question,
+			filter: { kind?: string; memoryType?: string } = {},
+		) {
+			if (first) await session.navigateTree(first, { summarize: false });
+			vectorSearch.mockClear();
+			filtered.mockClear();
+			mergedSearch.mockClear();
+			toolStart.mockClear();
+			toolEnd.mockClear();
+			const before = model.requests.length;
+			const args = { query, limit: 3, ...filter };
+			model.replies.push(toolCallSse(MEMORY_TOOL, args, 92, 1), textSse("OK", 8, 1));
+			await session.prompt(question);
+			expect(model.requests).toHaveLength(before + 2);
+			first ??= manager.getBranch().find((e) => e.type === "message" && e.message.role === "user")?.id;
+			expect(first).toBeDefined();
+			type WireMessage = {
+				role: string;
+				content: unknown;
+				tool_call_id?: string;
+				tool_calls?: { id: string; function: { name: string; arguments: string } }[];
+			};
+			const [initial, next] = model.requests
+				.slice(before)
+				.map((body) => JSON.parse(body.toString()).messages as WireMessage[]);
+			expect(initial.some((m) => ["assistant", "tool"].includes(m.role))).toBe(false);
+			const userContent = initial.filter((m) => m.role === "user").at(-1)?.content;
+			expect([question, [{ type: "text", text: question }]]).toContainEqual(userContent);
+			const call = next.flatMap((m) => m.tool_calls ?? []).find((c) => c.function.name === MEMORY_TOOL);
+			expect(JSON.parse(call!.function.arguments)).toEqual(args);
+			const tool = next.find((m) => m.role === "tool" && m.tool_call_id === call!.id);
+			const toolBody = JSON.stringify(tool?.content);
+			expect(toolBody).toContain("检索方式：hybrid");
+
+			expect(toolStart).toHaveBeenCalledTimes(1);
+			expect(toolEnd).toHaveBeenCalledTimes(1);
+			for (const [entry, body] of [
+				["auto", JSON.stringify(initial)],
+				["tool", toolBody],
+			] as const) {
+				const start = toolStart.mock.invocationCallOrder[0];
+				const end = toolEnd.mock.invocationCallOrder[0];
+				function ranks<T>(
+					mock: { invocationCallOrder: number[]; settledResults: MockSettledResult<T>[] },
+					keys: (value: T) => string[],
+				) {
+					return mock.settledResults.flatMap((result, i) => {
+						const order = mock.invocationCallOrder[i];
+						if (entry === "auto" ? order >= start : order <= start || order >= end) return [];
+						if (result.type !== "fulfilled") throw new Error("Search did not complete");
+						const ranking = keys(result.value);
+						return [expected.map((k) => ranking.indexOf(ids.get(k)!) + 1)];
+					});
+				}
+				const vectorRanks = ranks(vectorSearch.mock, (hits) => hits.map((hit) => hit.memoryId));
+				const filteredRanks = ranks(filtered.mock, (rows) => rows.map((row) => row.id));
+				const mergedRanks = ranks(mergedSearch.mock, (result) => result.records.map((row) => row.id));
+				expect(vectorRanks.length).toBeGreaterThan(0);
+				const returned = keysIn(body);
+				const referenced = [...ids].filter(([, id]) => body.includes(id)).map(([k]) => k);
+				expect([...returned].sort()).toEqual(referenced.sort());
+				const label = [key, entry, JSON.stringify(filter)].join(" ");
+				console.info(label, { expected, vectorRanks, filteredRanks, mergedRanks, http: returned });
+				if (!filter.kind && !filter.memoryType) {
+					const count = counts[entry];
+					if (data.positive.some(([id]) => id === key)) {
+						if (!returned.length) count.emptyPositive++;
+						else if (!returned.some((id) => expected.includes(id))) count.wrongOnly++;
+						else if (returned.length === expected.length && expected.every((id) => returned.includes(id)))
+							count.positiveExact++;
+						else count.partialOrMixed++;
+					} else if (returned.length) {
+						if (data.near.some(([id]) => id === key)) count.nearInjected++;
+						if (data.far.some(([id]) => id === key)) count.farInjected++;
+					}
+				}
+				expect.soft(returned.sort(), label).toEqual([...expected].sort());
+			}
+		}
+		try {
+			const sibling = split === "review" ? data.corpus.find(([key]) => key === "atlas_name") : undefined;
+			for (const fact of data.corpus) {
+				if (fact !== sibling) await remember(...fact);
+			}
+			const unitQuestion = data.positive.find(([key]) => split === "review" && key === "s7")?.[1];
+			if (sibling && unitQuestion) {
+				await check("only-units", unitQuestion, ["atlas_units"]);
+				await remember(...sibling);
+			}
+			for (const [key, question, expected] of data.positive) {
+				await check(key, question, Array.isArray(expected) ? expected : [expected]);
+			}
+			const filters = [{}, { kind: "fact" }, { memoryType: "semantic" }];
+			for (const [key, question] of [...data.near, ...data.far]) {
+				const checkTypes =
+					split === "review" || (split === "retest" && data.near.some(([id]) => id === key)) || key === "b3" || key === data.far[1][0];
+				for (const filter of checkTypes ? filters : [{}]) {
+					await check(key, question, [], question, filter);
+				}
+			}
+			console.info("HTTP recall", split, counts);
+			if (data.combined) await check("combined", ...data.combined);
+			if (unitQuestion) {
+				writeFileSync(join(root, "atlas_units.md"), "Withdrawn.");
+				await check("only-suffix", unitQuestion, []);
+			}
+			if (split === "regression") {
+				await check("catalog-wording", "商品目录请求超时后读哪份数据", ["catalog"]);
+				await check("dedup-wording", "发票按哪两个字段去重", ["invoice"]);
+				for (const end of ["", "？"]) await check("retention-wording", "工单附件保留多久" + end, ["retention"]);
+			}
+			if (split === "release") {
+				await check("amount", "报销金额超过多少美元需要人工审批？", ["quota"]);
+				await check("signers", "人工审批报销时需要几名预算负责人签字？", ["reviewers"]);
+				await check("amount-and-signers", "报销金额超过多少美元需要人工审批，审批时需要几名预算负责人签字？", [
+					"quota",
+					"reviewers",
+				]);
+				const seconds = data.near.find(([key]) => key === "b3")![1];
+				await remember("duration", "Image downloads have a timeout of 17 seconds.");
+				for (const filter of filters) await check("timeout-added", seconds, ["duration"], seconds, filter);
+				writeFileSync(join(root, "duration.md"), "Duration entry retired.");
+				for (const filter of filters) await check("timeout-withdrawn", seconds, [], seconds, filter);
+			}
+			if (split === "holdout") {
+				await remember("algorithm", "The gateway generates session keys using HKDF-SHA256.");
+				await check("algorithm-added", data.near[0][1], ["algorithm"]);
+				writeFileSync(join(root, "algorithm.md"), "Algorithm entry retired.");
+				const question = "Which algorithm generates gatewaySigningKey?";
+				writeFileSync(join(root, "rotation.md"), "Replaced by the identified key below.");
+				await remember(
+					"keyRotation",
+					"The gateway rotates its gatewaySigningKey session signing key every nine days.",
+				);
+				await check("identifier-only", question, [], "gatewaySigningKey");
+				await check("literal-identifier", "gatewaySigningKey", ["keyRotation"]);
+				await remember(
+					"keyAlgorithm",
+					"The gateway generates its gatewaySigningKey session key using the HKDF-SHA256 algorithm.",
+				);
+				await check("algorithm-wording", data.near[0][1], ["keyAlgorithm"]);
+				await check("identifier-positive", question, ["keyAlgorithm"], "gatewaySigningKey");
+				await remember("amount", "Manual approval starts above 450 euros for local reimbursements.");
+				await remember("people", "Local reimbursements under manual review need two finance reviewers.");
+				await check(
+					"compound",
+					"For local reimbursements, how many finance reviewers are required and above what amount does manual approval start?",
+					["people", "amount"],
+				);
+			}
+		} finally {
+			mergedSearch.mockRestore();
+			vectorSearch.mockRestore();
+			filtered.mockRestore();
+			await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+			session.dispose();
+			await model.close();
+			await store.close();
+			const { points } = await index.list(scope.projectId);
+			if (points.length) await index.remove(scope.projectId, points);
+			rmSync(root, { recursive: true, force: true });
+		}
+	},
+	400_000,
+);
+
+it.runIf(process.env.PI_MEMORY_EVIDENCE_EVAL === "1")("evaluates evidence selection on AgentSession HTTP", async () => {
+	const { runEvidenceBenchmark } = await import("../../benchmarks/memory-v3/evidence-benchmark.ts");
+	await runEvidenceBenchmark({
+		openSession: (root, url, manager, trace, factory) => openSession(root, url, manager, undefined, "openai-completions", true, [], undefined, false, false, { onEvidenceTrace: trace, evidenceJudgeFactory: factory }),
+		makeModel: () => new LoopbackModel(), startTask: activeTask,
+	});
+}, 3_600_000);
+
+it("periodic reads persist a single trigger across AgentSession requests and stop on pause", async () => {
+	const f = await createFixture(undefined,600,false,false,[],true);
+	try {
+		const taskId = await activeTask(f);
+		const triggers = () => f.manager.getBranch().filter(e=>e.type==="custom" && e.customType==="pi-enhanced.periodic-memory.v1" && !(e.data as {recordIds?: unknown}).recordIds);
+		await f.lookup("read", {path:"retained.md"});
+		expect(triggers()).toHaveLength(1);
+		await f.next();
+		const task=await invoke(f,"enhanced-task-inspect",taskId);
+		await invoke(f,"enhanced-task-pause",taskId+" "+task.task.revision);
+		await f.next();
+		expect(triggers()).toHaveLength(1);
+		expect(f.provider.requests).toHaveLength(4);
+		const file = f.manager.getSessionFile()!;
+		await f.closeSession();
+		const manager = SessionManager.open(file, join(f.root,"s"));
+		const reopened = await openSession(f.root, f.baseUrl, manager);
+		try {
+			const paused = await invoke(reopened,"enhanced-task-inspect",taskId);
+			const resumed = await invoke(reopened,"enhanced-task-resume",taskId+" "+paused.task.revision);
+			await invoke(reopened,"enhanced-task-step",taskId+" inspect bind");
+			const step = resumed.steps.find((s: {stepId:string})=>s.stepId==="inspect");
+			if (step.status !== "running") await invoke(reopened,"enhanced-task-step",taskId+" inspect start "+step.revision);
+			f.provider.replies.push(toolCallSse("read",{path:"missing.txt"},19,1), textSse("Recovered.",4,1));
+			await reopened.session.prompt("Continue.");
+			expect(manager.getBranch().filter(e=>e.type==="custom" && e.customType==="pi-enhanced.periodic-memory.v1" && !(e.data as {recordIds?:unknown}).recordIds)).toHaveLength(1);
+			expect(f.provider.requests).toHaveLength(6);
+		} finally {
+			await reopened.session.extensionRunner.emit({type:"session_shutdown",reason:"quit"});
+			reopened.session.dispose();
+		}
+	} finally {
+		await f.closeSession();
+		await f.provider.close();
+		rmSync(f.root,{recursive:true,force:true});
+	}
+});

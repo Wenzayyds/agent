@@ -1,5 +1,6 @@
 import { Type } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { sessionEvidenceJudgeFactory } from "../context/session-evidence-budget.ts";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { registerMemoryContextPolicy } from "../context/request-policy.ts";
 import { KNOWLEDGE_READ, knowledgeResultReferences } from "../knowledge/tools.ts";
 import { currentScopedTaskReader } from "../task-manager/reader.ts";
@@ -7,6 +8,7 @@ import {
 	CORE_MEMORY_NAMES,
 	type CoreMemoryName,
 	classifyMemory,
+	MAX_MEMORY_QUERY_LENGTH,
 	MEMORY_CATEGORIES,
 	MEMORY_KINDS,
 	MEMORY_LIFECYCLES,
@@ -26,10 +28,12 @@ import {
 	type SessionRecallMode,
 	sameMemoryRevision,
 } from "./contracts.ts";
-import { MEMORY_SEARCH_TOOL, memorySourceDetails, object } from "./disclosure.ts";
+import { currentAccess, MEMORY_SEARCH_TOOL, memoryReference, memorySourceDetails, object } from "./disclosure.ts";
+import { renderEvidenceToolResult, searchEvidenceTool } from "./evidence-tool.ts";
+import { localDreamModel } from "./dream-consolidation.ts";
 import { MemoryError } from "./errors.ts";
 import { redactMemoryOutput, truncateMemoryOutput } from "./output-safety.ts";
-import { searchMemoryReferences } from "./reference-search.ts";
+import { containsIdentifier, isCodeIdentifier, searchMemoryReferences } from "./reference-search.ts";
 import type { MemoryRuntime } from "./runtime.ts";
 import { type MemoryReviewAction, MemoryService } from "./service.ts";
 
@@ -89,6 +93,15 @@ function registerTaskDreamCommand(pi: ExtensionAPI, getRuntime: RuntimeGetter): 
 				return notifyUsage(ctx, "/enhanced-memory-dream <task-id> [save|review]");
 			try {
 				const { service } = readyService(getRuntime());
+				if (taskId === "--consolidate" && !action) {
+					const current = () => ctx.isProjectTrusted() && getRuntime()?.backend === service;
+					const result = await service.consolidateDreams(
+						localDreamModel(process.env.PI_ENHANCED_DREAM_LOCAL_MODEL || "qwen2.5:7b"),
+						current,
+					);
+					ctx.ui.notify(`合并 ${result.merged} 条；新经验候选 ${result.candidates.join(", ") || "0 条"}`, "info");
+					return;
+				}
 				const resolveTask = async () => {
 					if (!ctx.isProjectTrusted() || getRuntime()?.backend !== service) return undefined;
 					const task = await currentScopedTaskReader(pi.events, ctx)?.get(taskId);
@@ -613,7 +626,14 @@ function registerRevisionCommands(pi: ExtensionAPI, getRuntime: RuntimeGetter): 
 				try {
 					const { runtime, service } = readyService(getRuntime());
 					if (action === "promote") {
-						const candidate = await service.proposeProjectPromotion(id, revision, reason, ctx);
+						const topic = rest[0]?.startsWith("--topic=") ? rest[0].slice(8) : undefined;
+						const candidate = await service.proposeProjectPromotion(
+							id,
+							revision,
+							topic === undefined ? reason : rest.slice(1).join(" "),
+							ctx,
+							topic,
+						);
 						ctx.ui.notify(
 							`项目记忆 id=${candidate.id} status=${candidate.status} revision=${candidate.revision}`,
 							"info",
@@ -622,7 +642,22 @@ function registerRevisionCommands(pi: ExtensionAPI, getRuntime: RuntimeGetter): 
 					}
 					const content = await ctx.ui.input("修改记忆正文");
 					if (content === undefined || getRuntime() !== runtime) return;
-					const record = await service.updateContent(id, content, revision, undefined, {
+					const current = await service.get(id);
+					let data = current?.data;
+					if (current?.type === "preference" && data?.value !== undefined) {
+						const input = await ctx.ui.input("修改偏好值（字符串、数字或布尔值）");
+						if (input === undefined || getRuntime() !== runtime) return;
+						let value: unknown;
+						try {
+							value = JSON.parse(input);
+						} catch {
+							value = input;
+						}
+						if (typeof value !== "string" && typeof value !== "number" && typeof value !== "boolean")
+							throw new Error("偏好值类型无效");
+						data = { ...data, value };
+					}
+					const record = await service.updateContent(id, content, revision, data, {
 						source: { type: "user", ref: `session:${ctx.sessionManager.getSessionId()}` },
 						reason,
 					});
@@ -734,6 +769,26 @@ export function registerSaveFactTool(pi: ExtensionAPI, getRuntime: RuntimeGetter
 	});
 }
 
+function identifierQuestion(term: string, ctx: ExtensionContext): string | undefined {
+	if (!isCodeIdentifier(term)) return;
+	const latest = ctx.sessionManager
+		.getBranch()
+		.findLast((entry) => entry.type === "message" && entry.message.role === "user");
+	if (latest?.type !== "message" || latest.message.role !== "user") return;
+	const content = latest.message.content;
+	const question = (
+		typeof content === "string"
+			? content
+			: content
+					.filter((block) => block.type === "text")
+					.map((block) => block.text)
+					.join("\n")
+	)
+		.trim()
+		.slice(0, MAX_MEMORY_QUERY_LENGTH);
+	return question !== term && containsIdentifier(question, term) ? question : undefined;
+}
+
 function registerSearchTool(pi: ExtensionAPI, getRuntime: RuntimeGetter, available: boolean): void {
 	registerMemoryContextPolicy(pi);
 	pi.registerTool({
@@ -775,11 +830,13 @@ function registerSearchTool(pi: ExtensionAPI, getRuntime: RuntimeGetter, availab
 			{ additionalProperties: false },
 		),
 		executionMode: "parallel",
-		async execute(_toolCallId, params) {
+		async execute(_toolCallId, params, signal, _update, ctx) {
 			try {
 				const { runtime, service } = readyService(getRuntime());
 				const query: ScopedSearchQuery = {
 					text: params.query ?? "",
+					originalQuestion: identifierQuestion(params.query?.trim() ?? "", ctx),
+					automatic: Boolean(params.query?.trim()),
 					types: params.memoryType ? [params.memoryType] : undefined,
 					preferenceKey: params.preferenceKey,
 					conditions: params.conditions,
@@ -792,13 +849,53 @@ function registerSearchTool(pi: ExtensionAPI, getRuntime: RuntimeGetter, availab
 					statuses: ["verified"],
 				};
 				query.visibility = await runtime.visibility?.();
+				if (runtime.evidenceSelection && query.automatic && !query.preferenceKey) {
+					const sessionId = ctx.sessionManager.getSessionId();
+					const checkSession = () => {
+						if (
+							signal?.aborted ||
+							getRuntime() !== runtime ||
+							!ctx.isProjectTrusted() ||
+							ctx.sessionManager.getSessionId() !== sessionId ||
+							!pi.getActiveTools().includes(MEMORY_SEARCH_TOOL)
+						) {
+							throw new MemoryError("MEMORY_RUNTIME_CLOSED", "Memory lookup is no longer available");
+						}
+					};
+					return await searchEvidenceTool(
+						{
+							config: runtime.evidenceSelection,
+							factory: runtime.evidenceJudgeFactory ?? sessionEvidenceJudgeFactory(pi.events, ctx),
+							cache: runtime.evidenceCache,
+							onTrace: runtime.onEvidenceTrace,
+							query,
+							root: runtime.scope?.rootPath,
+							signal,
+							checkSession,
+							search: (scoped, lexicalOnly) => visibleSearch(runtime, service, scoped, lexicalOnly),
+							readCurrent(observed) {
+								checkSession();
+								const view = currentAccess(pi.events, ctx, pi.getActiveTools());
+								const current = view.read(memoryReference(observed, query.visibility ?? {}, true));
+								return current && sameMemoryRevision(observed, current) ? current : undefined;
+							},
+						},
+						TOOL_RESULT_CHARACTERS,
+					);
+				}
 				const result = await visibleSearch(runtime, service, query);
 				const references = await searchMemoryReferences(
 					query.text,
 					async (text) =>
 						text === query.text
 							? result.records
-							: (await visibleSearch(runtime, service, { ...query, text })).records,
+							: (
+									await visibleSearch(runtime, service, {
+										...query,
+										text,
+										originalQuestion: query.originalQuestion ?? query.text,
+									})
+								).records,
 					query.preferenceKey === undefined,
 				);
 				const records = await recheckToolRecords(runtime, service, references.records, query);
@@ -832,7 +929,7 @@ function registerSearchTool(pi: ExtensionAPI, getRuntime: RuntimeGetter, availab
 	});
 }
 
-async function visibleSearch(runtime: MemoryRuntime, service: MemoryService, query: ScopedSearchQuery) {
+export async function visibleSearch(runtime: MemoryRuntime, service: MemoryService, query: ScopedSearchQuery, lexicalOnly = false) {
 	const visibility = query.visibility ?? (await runtime.visibility?.());
 	const scoped = {
 		...query,
@@ -842,7 +939,7 @@ async function visibleSearch(runtime: MemoryRuntime, service: MemoryService, que
 		),
 		statuses: ["verified" as const],
 	};
-	return runtime.intelligence
+	return runtime.intelligence && !lexicalOnly
 		? runtime.intelligence.search(scoped)
 		: {
 				records: await service.search(scoped),
@@ -893,6 +990,8 @@ export function renderMemoryToolResult(
 	projectRoot: string | undefined,
 	retrieval: unknown,
 ): string {
+	const view = object(retrieval);
+	if (view && Object.hasOwn(view, "evidenceView")) return renderEvidenceToolResult(records, projectRoot, view.evidenceView, TOOL_RESULT_CHARACTERS);
 	const { mode: rawMode, fallbackReason: rawReason } = object(retrieval) ?? {};
 	const mode = rawMode === "hybrid" || rawMode === "semantic" ? rawMode : "lexical";
 	const reason = typeof rawReason === "string" && /^[a-z-]{1,64}$/u.test(rawReason) ? rawReason : undefined;

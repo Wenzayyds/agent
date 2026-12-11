@@ -200,6 +200,17 @@ export class TaskProvider {
 		});
 	}
 
+	/** Bind a generated validation target once, in the transaction that freezes the suite. */
+	bindFrozenPytest(taskId: string, stepId: string, expectedRevision: number, target: string, expectedSha256: string) {
+		this.require(taskId);
+		const change = this.database.prepare(
+			"UPDATE task_steps SET validation_json=?, revision=revision+1 WHERE task_id=? AND step_id=? AND revision=? AND validation_json IS NULL AND status='running'"
+		).run(JSON.stringify({kind:"pytest",target,expectedSha256}),taskId,stepId,expectedRevision);
+		if (change.changes !== 1) throw new TaskError("TASK_REVISION_CONFLICT", "Validation already bound or step changed");
+		this.appendEvent(taskId, "step_validation_frozen", "ma1-coordinator", {stepId,target,expectedSha256},Date.now());
+		this.writeSnapshot(taskId,Date.now());
+	}
+
 	setStepStatus(
 		taskId: string,
 		stepId: string,

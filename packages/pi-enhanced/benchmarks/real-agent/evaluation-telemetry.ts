@@ -46,6 +46,10 @@ export interface ReservationDiagnostics {
 	remainingTokenHeadroom: number;
 	maxTotalCostUsd: number;
 	remainingCostHeadroomUsd: number;
+	futureReservedRequests?: number;
+	stage?: "generation" | "revision" | "edit" | "diagnosis" | "final";
+	futureReservedTokens?: number;
+	futureReservedCostUsd?: number;
 }
 export interface ReservationSettlement {
 	committedTokens: number;
@@ -65,6 +69,14 @@ export interface ProviderObservation {
 	doneSeen: boolean;
 	inputTokens: number | null;
 	outputTokens: number | null;
+	actualMaxTokens?: number;
+	modelStopReason?: string;
+	modelRequestedTools?: boolean;
+	reasoningTokens?: number;
+	nonReasoningCompletionTokens?: number;
+	sawReasoning?: boolean;
+	sawVisibleText?: boolean;
+	visibleTextTokens?: number;
 	totalTokens: number | null;
 	conservativeCostUsd: number | null;
 	reservedTokenUpperBound: number | null;

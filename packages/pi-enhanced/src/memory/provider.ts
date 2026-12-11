@@ -248,6 +248,24 @@ export class LocalMemoryProvider {
 		this.conflictingEvidence = check;
 		this.storageOperation(() =>
 			this.transaction(() => {
+				const preferences = this.database
+					.prepare(`SELECT m.* FROM memories m JOIN memory_metadata md ON md.memory_id=m.id
+					WHERE m.project_id=? AND m.status='verified' AND md.lifecycle='active' AND md.scope_kind='project' AND md.memory_type='preference'
+					AND md.subject_key IS NOT NULL AND json_type(md.data_json,'$.value') IS NOT NULL
+					ORDER BY (SELECT max(v.verified_at) FROM memory_verifications v WHERE v.memory_id=m.id AND v.verified_content_revision=m.content_revision AND v.verification_type='user_confirmed') DESC,m.updated_at DESC,m.id`)
+					.all(this.projectId) as unknown as MemoryRow[];
+				const seen = new Set<string>();
+				for (const row of preferences) {
+					const pref = this.hydrate(row);
+					if (
+						(pref.validFrom ?? 0) <= Date.now() &&
+						(pref.validUntil ?? Infinity) > Date.now() &&
+						!seen.has(pref.subjectKey!)
+					) {
+						seen.add(pref.subjectKey!);
+						this.expireOtherPreferences(pref, Date.now());
+					}
+				}
 				const orphans = this.database
 					.prepare(`SELECT m.id,m.status,m.revision FROM memories m
 					LEFT JOIN memory_metadata md ON md.memory_id=m.id
@@ -317,6 +335,7 @@ export class LocalMemoryProvider {
 		input: StoredCandidateInput,
 		validateSource?: () => void,
 		validateExisting?: (existing: MemoryRecord) => void,
+		afterSave?: (id: string) => void,
 	): Promise<MemoryRecord> {
 		this.assertOpen();
 		const recordScope = input.scope ?? inferMemoryScope([input.source], input.metadata?.category ?? "other");
@@ -360,10 +379,27 @@ export class LocalMemoryProvider {
 						.get(this.projectId, input.derivation.id, input.derivation.revision)
 				)
 					this.throwMissingOrRevision(input.derivation.id);
+				const derivedIdentity =
+					scopeKind === "project" && (input.derivation || input.source.ref.startsWith("dream-summary:"));
+				// Pre-topic databases stored a content-only tombstone. Respect it when its
+				// scope cannot be reconstructed. New derived rows tombstone their scoped hash.
+				if (derivedIdentity)
+					this.assertNotForgotten(
+						input.kind,
+						scopedContentHash(input.normalizedContent, input.kind, type, recordScope, input.data?.taskId),
+					);
+				const origin = input.derivation
+					? "memory:" + input.derivation.id + ":" + input.derivation.revision + ":session:"
+					: input.source.ref;
 				const existing = this.database
 					.prepare(`SELECT m.id, m.content_hash, md.data_json FROM memories m JOIN memory_metadata md ON md.memory_id=m.id
 						WHERE m.project_id=? AND m.kind=? AND m.normalized_content=? AND md.memory_type=? AND md.scope_kind=? AND md.scope_id=?
 						AND json_extract(md.data_json, '$.taskId') IS ?
+						AND ((?=1 AND md.subject_key IS ?
+						AND NOT EXISTS (SELECT 1 FROM memory_sources mixed WHERE mixed.memory_id=m.id
+							AND mixed.source_ref GLOB 'memory:*:session:*' AND substr(mixed.source_ref,1,length(?))<>?)
+						AND EXISTS (SELECT 1 FROM memory_sources s WHERE s.memory_id=m.id AND substr(s.source_ref,1,length(?))=?))
+						OR (?=0 AND NOT EXISTS (SELECT 1 FROM memory_sources s WHERE s.memory_id=m.id AND (s.source_ref GLOB 'dream-summary:*' OR (md.scope_kind='project' AND s.source_ref GLOB 'memory:*:session:*')))))
 						ORDER BY m.created_at, m.id LIMIT 1`)
 					.get(
 						this.projectId,
@@ -373,6 +409,13 @@ export class LocalMemoryProvider {
 						scopeKind,
 						scopeId,
 						input.data?.taskId ?? null,
+						Number(!!derivedIdentity),
+						input.metadata?.subjectKey ?? null,
+						origin,
+						origin,
+						origin,
+						origin,
+						Number(!!derivedIdentity),
 					) as { id: string; content_hash: string; data_json: string } | undefined;
 				if (existing && validateExisting) validateExisting(this.getCurrent(existing.id)!);
 				if (existing && dream) {
@@ -490,6 +533,7 @@ export class LocalMemoryProvider {
 						.run(this.projectId, id, input.derivation.id, input.now);
 				if (existing && Number(sourceResult.changes) === 1)
 					this.writeAudit(id, null, "source_attached", null, input.source, input.now);
+				afterSave?.(id);
 				if (dream) pending = this.recordSubjectReview(this.getCurrent(id)!);
 				return id;
 			}),
@@ -498,6 +542,263 @@ export class LocalMemoryProvider {
 		const record = await this.get(recordId);
 		if (!record) throw new MemoryError("MEMORY_STORAGE_ERROR", "Saved memory could not be read back");
 		return record;
+	}
+
+	private checkPreferenceVerification(subjectKey: string, confirmed: boolean) {
+		if (
+			!confirmed &&
+			this.database
+				.prepare(
+					`SELECT 1 FROM memories m JOIN memory_metadata md ON md.memory_id=m.id JOIN memory_verifications v ON v.memory_id=m.id
+						WHERE m.project_id=? AND md.scope_kind='project' AND md.memory_type='preference' AND md.subject_key=? AND v.verification_type='user_confirmed' LIMIT 1`,
+				)
+				.get(this.projectId, subjectKey)
+		)
+			throw new MemoryError("MEMORY_VALIDATION_ERROR", "File evidence cannot replace a user-confirmed preference");
+	}
+
+	private updateScheduledPreference(id: string, now: number) {
+		const memory = this.getCurrent(id);
+		if (
+			memory?.type !== "preference" ||
+			memory.scope?.kind !== "project" ||
+			memory.status !== "verified" ||
+			!memory.subjectKey ||
+			!memory.validFrom ||
+			memory.validFrom <= now
+		)
+			return;
+		if (memory.lifecycle === "active") {
+			this.checkPreferenceVerification(
+				memory.subjectKey,
+				memory.verifications.some(
+					(v) => v.type === "user_confirmed" && v.verifiedContentRevision === memory.contentRevision,
+				),
+			);
+			this.expireOtherPreferences(memory, now);
+			return;
+		}
+		// A supersession and its cutoff audit were written in the same transaction.
+		const predecessors = this.database
+			.prepare(`
+			SELECT m.id, json_extract(a.before_json,'$.validUntil') AS original_end
+			FROM memory_relations r JOIN memories m ON m.id=r.target_memory_id
+			JOIN memory_metadata md ON md.memory_id=m.id
+			JOIN memory_governance_audit a ON a.memory_id=m.id AND a.created_at=r.created_at
+			WHERE r.project_id=? AND r.source_memory_id=? AND r.relation='supersedes'
+			AND md.subject_key=? AND m.status='verified' AND md.lifecycle='active'
+			AND a.action='metadata_changed' AND json_extract(a.after_json,'$.validUntil')=md.valid_until
+			AND md.valid_until=?`)
+			.all(this.projectId, id, memory.subjectKey, memory.validFrom);
+		const next = this.database
+			.prepare(`
+			SELECT MIN(md.valid_from) AS start FROM memory_metadata md JOIN memories m ON m.id=md.memory_id
+			WHERE m.project_id=? AND m.status='verified' AND md.lifecycle='active'
+			AND md.memory_type='preference' AND md.scope_kind='project' AND md.subject_key=? AND md.valid_from>=?`)
+			.get(this.projectId, memory.subjectKey, memory.validFrom);
+		for (const row of predecessors) {
+			const end = Math.min(Number(row.original_end ?? Infinity), Number(next?.start ?? Infinity));
+			const until = Number.isFinite(end) ? end : null;
+			this.database
+				.prepare("UPDATE memory_metadata SET valid_until=?, updated_at=? WHERE memory_id=?")
+				.run(until, now, row.id);
+			this.database.prepare("UPDATE memories SET revision=revision+1, updated_at=? WHERE id=?").run(now, row.id);
+			this.writeAudit(
+				String(row.id),
+				null,
+				"metadata_changed",
+				{ validUntil: memory.validFrom },
+				{ validUntil: until },
+				now,
+			);
+		}
+	}
+
+	private expireOtherPreferences(memory: MemoryRecord, now: number) {
+		if (!memory.subjectKey || memory.data?.value === undefined) return;
+		const previous = this.database
+			.prepare(
+				`SELECT m.* FROM memories m JOIN memory_metadata md ON md.memory_id=m.id WHERE m.project_id=? AND m.id<>? AND m.status='verified' AND md.scope_kind='project' AND md.memory_type='preference' AND md.subject_key=?`,
+			)
+			.all(this.projectId, memory.id, memory.subjectKey) as unknown as MemoryRow[];
+		const start = Math.max(now, memory.validFrom ?? 0);
+		let end = memory.validUntil ?? Infinity;
+		if (end <= start) return;
+		const shorten = (record: MemoryRecord, until: number) => {
+			this.database
+				.prepare("UPDATE memory_metadata SET valid_until=?, updated_at=? WHERE memory_id=?")
+				.run(until, now, record.id);
+			if (record.id !== memory.id)
+				this.database
+					.prepare("UPDATE memories SET revision=revision+1, updated_at=? WHERE id=?")
+					.run(now, record.id);
+			this.writeAudit(
+				record.id,
+				null,
+				"metadata_changed",
+				{ validUntil: record.validUntil },
+				{ validUntil: until },
+				now,
+			);
+		};
+		for (const row of previous) {
+			const old = this.hydrate(row);
+			if ((old.validUntil ?? Infinity) <= start || old.lifecycle !== "active") continue;
+			if ((old.validFrom ?? 0) > start) {
+				end = Math.min(end, old.validFrom!);
+				continue;
+			}
+			if (old.data?.value === memory.data.value) continue;
+			if (start > now && (old.validFrom ?? 0) < start) shorten(old, start);
+			else this.applyStatus(row, "stale", now);
+			this.database
+				.prepare(
+					"INSERT INTO memory_relations VALUES (?,?,?,'supersedes',?) ON CONFLICT(source_memory_id,target_memory_id,relation) DO UPDATE SET created_at=excluded.created_at",
+				)
+				.run(this.projectId, memory.id, row.id, now);
+		}
+		if (end < (memory.validUntil ?? Infinity)) shorten(memory, end);
+	}
+
+	claimDreamBatch(batch: string, owner: string): boolean {
+		return this.transaction(() => {
+			if (this.currentProposal(batch)) return false;
+			const key = "dream-lease:" + batch;
+			const row = this.database.prepare("SELECT value FROM storage_metadata WHERE key=?").get(key);
+			if (row && JSON.parse(String(row.value)).until > Date.now()) return false;
+			setMetadata(this.database, key, JSON.stringify({ owner, until: Date.now() + 120_000 }));
+			return true;
+		});
+	}
+	ownsDreamBatch(batch: string, owner: string): boolean {
+		return !!this.database
+			.prepare(
+				"SELECT 1 FROM storage_metadata WHERE key=? AND json_extract(value,'$.owner')=? AND json_extract(value,'$.until')>?",
+			)
+			.get("dream-lease:" + batch, owner, Date.now());
+	}
+	releaseDreamBatch(batch: string, owner: string) {
+		this.database
+			.prepare("DELETE FROM storage_metadata WHERE key=? AND json_extract(value,'$.owner')=?")
+			.run("dream-lease:" + batch, owner);
+	}
+	claimDreamDay(now: number): boolean {
+		return this.transaction(() => {
+			const key = "dream-next:" + this.projectId;
+			const row = this.database.prepare("SELECT value FROM storage_metadata WHERE key=?").get(key);
+			if (row && Number(row.value) > now) return false;
+			setMetadata(this.database, key, String(now + 86_400_000));
+			return true;
+		});
+	}
+
+	dreamInputs(): MemoryRecord[] {
+		const rows = this.database
+			.prepare(`SELECT m.* FROM memories m JOIN memory_metadata md ON md.memory_id=m.id
+			WHERE m.project_id=? AND m.status='verified' AND md.lifecycle='active' AND md.scope_kind='project'
+			AND md.subject_key IS NOT NULL AND md.memory_type IN ('semantic','episodic','preference')
+			ORDER BY m.created_at,m.id`)
+			.all(this.projectId) as unknown as MemoryRow[];
+		return rows.map((row) => this.hydrate(row));
+	}
+
+	hasDerivation(id: string, source: string): boolean {
+		return !!this.database
+			.prepare(
+				"SELECT 1 FROM memory_relations WHERE project_id=? AND source_memory_id=? AND target_memory_id=? AND relation='derived_from'",
+			)
+			.get(this.projectId, id, source);
+	}
+
+	// Edges bind immutable record revisions. Retain older edges even if a later batch
+	// selected another representative for the same wording.
+	independentDreamSources(
+		cited: readonly MemoryRecord[],
+		pairs: readonly (readonly [MemoryRecord, MemoryRecord])[] = [],
+	): number {
+		const parents = new Map<string, string>();
+		const root = (key: string) => {
+			let id = key;
+			while (parents.has(id)) id = parents.get(id)!;
+			if (id !== key) parents.set(key, id);
+			return id;
+		};
+		const connect = (left: string, right: string) => {
+			const a = root(left),
+				b = root(right);
+			if (a !== b) parents.set(a, b);
+		};
+		const edges = this.database
+			.prepare(
+				`SELECT memory_id,after_json FROM memory_governance_audit WHERE project_id=? AND action='dream_alias'`,
+			)
+			.all(this.projectId);
+		for (const edge of edges) {
+			const target = JSON.parse(String(edge.after_json));
+			connect(JSON.stringify([edge.memory_id, target.sourceRevision]), JSON.stringify([target.id, target.revision]));
+		}
+		const key = (r: MemoryRecord) => JSON.stringify([r.id, r.revision]);
+		for (const [a, b] of pairs) connect(key(a), key(b));
+		return new Set(cited.map((r) => root(key(r)))).size;
+	}
+
+	dreamAlias(record: MemoryRecord): { id: string; revision: number } | undefined {
+		const row = this.database
+			.prepare(
+				"SELECT after_json FROM memory_governance_audit WHERE project_id=? AND memory_id=? AND action='dream_alias' AND json_extract(after_json,'$.sourceRevision')=? ORDER BY created_at DESC LIMIT 1",
+			)
+			.get(this.projectId, record.id, record.revision);
+		return row ? JSON.parse(String(row.after_json)) : undefined;
+	}
+
+	finishDream(
+		batch: string,
+		inputs: readonly MemoryRecord[],
+		aliases: readonly [number, number][],
+		cited: readonly MemoryRecord[],
+		lesson: string | null,
+		candidate: string | null,
+		validate: () => void,
+	) {
+		const persist = () => {
+			validate();
+			const now = Date.now();
+			this.database
+				.prepare(
+					`INSERT INTO memory_maintenance_proposals(id,project_id,action,source_ids_json,expected_revisions_json,proposed_content,justification,status,created_at,applied_at) VALUES (?,?,'merge',?,?,?,'Auto Dream','applied',?,?)`,
+				)
+				.run(
+					batch,
+					this.projectId,
+					JSON.stringify(cited.map((r) => r.id)),
+					JSON.stringify(cited.map((r) => r.revision)),
+					lesson,
+					now,
+					now,
+				);
+			for (const [from, to] of aliases) {
+				const original = inputs[from]!,
+					target = inputs[to]!;
+				this.writeAudit(
+					original.id,
+					batch,
+					"dream_alias",
+					null,
+					{ sourceRevision: original.revision, id: target.id, revision: target.revision },
+					now,
+				);
+				this.database
+					.prepare("INSERT OR IGNORE INTO memory_relations VALUES (?,?,?,'related_to',?)")
+					.run(this.projectId, original.id, target.id, now);
+			}
+			if (candidate)
+				for (const source of cited)
+					this.database
+						.prepare("INSERT INTO memory_relations VALUES (?,?,?,'derived_from',?)")
+						.run(this.projectId, candidate, source.id, now);
+		};
+		if (this.database.isTransaction) persist();
+		else this.transaction(persist);
 	}
 
 	countAll(): number {
@@ -526,24 +827,41 @@ export class LocalMemoryProvider {
 		});
 	}
 
-	async search(query: ProviderSearchQuery): Promise<MemoryRecord[]> {
+	async search(
+		query: ProviderSearchQuery,
+		accept: (record: MemoryRecord) => MemoryRecord | null = (row) => row,
+	): Promise<MemoryRecord[]> {
 		this.assertOpen();
 		const limit = Math.max(1, Math.min(query.limit ?? DEFAULT_LIMIT, MAX_LIMIT));
-		const text = query.text.trim();
-		return this.storageOperation(() => {
-			if (query.preferenceKey !== undefined || !text) return this.selectLiteral("", query, limit);
+		const text = query.text.trim().replace(/(?<=\p{Script=Han})\s+(?=\p{Script=Han})/gu, "");
+		return this.withReadSnapshot(() => {
 			const records = new Map<string, MemoryRecord>();
-			if (!query.types || query.types.includes("preference")) {
-				for (const record of this.selectLiteral("", { ...query, preferenceKey: text }, limit))
-					records.set(record.id, record);
+			const collect = (page: (offset: number) => MemoryRecord[]) => {
+				for (let offset = 0; records.size < limit; offset += limit) {
+					const rows = page(offset);
+					for (const row of rows) {
+						const current = accept(row);
+						if (current) records.set(current.id, current);
+						if (records.size >= limit) break;
+					}
+					if (rows.length < limit) break;
+				}
+			};
+			if (query.preferenceKey !== undefined || !text)
+				collect((offset) => this.selectLiteral("", query, limit, offset));
+			else {
+				if (!query.types || query.types.includes("preference"))
+					collect((offset) => this.selectLiteral("", { ...query, preferenceKey: text }, limit, offset));
+				const preferLiteral = /[+#./_\\-]|\p{Script=Han}/u.test(text);
+				if (preferLiteral) collect((offset) => this.selectLiteral(text, query, limit, offset));
+				const terms = query.text.trim().split(/\s+/u);
+				if (terms.length > 1 && terms.every((term) => /^\p{Script=Han}+$/u.test(term)))
+					collect((offset) => this.selectLiteral(terms, query, limit, offset));
+				if (this.searchStatus === "fts-ready" && !/[+#]/.test(text))
+					collect((offset) => this.selectFts(text, query, limit, offset));
+				if (!preferLiteral) collect((offset) => this.selectLiteral(text, query, limit, offset));
 			}
-			if (this.searchStatus === "fts-ready") {
-				for (const record of this.selectFts(text, query, limit)) records.set(record.id, record);
-			}
-			if (this.searchStatus === "degraded" || /[^\u0000-\u007f]/u.test(text) || records.size < limit) {
-				for (const record of this.selectLiteral(text, query, limit)) records.set(record.id, record);
-			}
-			return [...records.values()].slice(0, limit);
+			return [...records.values()];
 		});
 	}
 
@@ -639,6 +957,7 @@ export class LocalMemoryProvider {
 							? "archived"
 							: "restored"
 						: "metadata_changed";
+				if (action === "archived" || action === "restored") this.updateScheduledPreference(options.id, options.now);
 				this.writeAudit(
 					options.id,
 					null,
@@ -772,6 +1091,16 @@ export class LocalMemoryProvider {
 					if (pending) return;
 				}
 				if (options.status === "verified") options.validateSource?.();
+				if (
+					options.status === "verified" &&
+					memory.type === "preference" &&
+					memory.scope?.kind === "project" &&
+					memory.subjectKey &&
+					memory.data?.value !== undefined
+				) {
+					this.checkPreferenceVerification(memory.subjectKey, options.verification?.type === "user_confirmed");
+					this.expireOtherPreferences(memory, options.now);
+				}
 				const result = this.database
 					.prepare(
 						"UPDATE memories SET status=?, revision=revision+1, updated_at=? WHERE id=? AND project_id=? AND revision=?",
@@ -851,13 +1180,19 @@ export class LocalMemoryProvider {
 						type: record.type,
 						scope: record.scope,
 						lifecycle: record.lifecycle,
-						dedupe_hash: scopedContentHash(
-							current.normalized_content,
-							record.kind,
-							record.type ?? inferMemoryType(record.kind, record.category),
-							recordScope(record),
-							record.data?.taskId,
-						),
+						dedupe_hash:
+							record.scope?.kind === "project" &&
+							record.sources.some(
+								(s) => s.ref.startsWith("dream-summary:") || /^memory:[^:]+:\d+:session:/.test(s.ref),
+							)
+								? current.content_hash
+								: scopedContentHash(
+										current.normalized_content,
+										record.kind,
+										record.type ?? inferMemoryType(record.kind, record.category),
+										recordScope(record),
+										record.data?.taskId,
+									),
 						sources: record.sources,
 						verifications: record.verifications,
 					},
@@ -907,6 +1242,10 @@ export class LocalMemoryProvider {
 	}
 
 	async getProposal(id: string): Promise<MaintenanceProposal | null> {
+		return this.currentProposal(id);
+	}
+
+	currentProposal(id: string): MaintenanceProposal | null {
 		this.assertOpen();
 		return this.storageOperation(() => {
 			const row = this.database
@@ -1058,6 +1397,7 @@ export class LocalMemoryProvider {
 		this.database
 			.prepare("UPDATE memories SET revision=revision+1, updated_at=? WHERE id=? AND project_id=? AND revision=?")
 			.run(now, record.id, this.projectId, record.revision);
+		this.updateScheduledPreference(record.id, now);
 		this.writeAudit(
 			record.id,
 			null,
@@ -1180,7 +1520,7 @@ export class LocalMemoryProvider {
 		};
 	}
 
-	private selectFts(text: string, query: ProviderSearchQuery, limit: number): MemoryRecord[] {
+	private selectFts(text: string, query: ProviderSearchQuery, limit: number, offset = 0): MemoryRecord[] {
 		const fts = text
 			.split(/\s+/u)
 			.filter(Boolean)
@@ -1190,22 +1530,27 @@ export class LocalMemoryProvider {
 		const { clauses, parameters } = buildFilters(this.projectId, query);
 		const rows = this.database
 			.prepare(
-				`SELECT m.* FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid JOIN memory_metadata md ON md.memory_id=m.id WHERE memory_fts MATCH ? AND ${clauses.join(" AND ")} ORDER BY ${searchOrdering(query, "bm25(memory_fts)")} LIMIT ?`,
+				`SELECT m.* FROM memory_fts JOIN memories m ON m.rowid=memory_fts.rowid JOIN memory_metadata md ON md.memory_id=m.id WHERE memory_fts MATCH ? AND ${clauses.join(" AND ")} ORDER BY ${searchOrdering(query, "bm25(memory_fts)")} LIMIT ? OFFSET ?`,
 			)
-			.all(fts, ...parameters, limit) as unknown as MemoryRow[];
+			.all(fts, ...parameters, limit, offset) as unknown as MemoryRow[];
 		return rows.map((row) => this.hydrate(row));
 	}
 
-	private selectLiteral(text: string, query: ProviderSearchQuery, limit: number): MemoryRecord[] {
+	private selectLiteral(
+		text: string | string[],
+		query: ProviderSearchQuery,
+		limit: number,
+		offset = 0,
+	): MemoryRecord[] {
 		const { clauses, parameters } = buildFilters(this.projectId, query);
-		if (text) {
+		for (const term of Array.isArray(text) ? text : text ? [text] : []) {
 			clauses.push("instr(lower(m.normalized_content), lower(?)) > 0");
-			parameters.push(text.normalize("NFKC"));
+			parameters.push(term.normalize("NFKC"));
 		}
 		const rows = this.database
 			.prepare(`SELECT m.* FROM memories m JOIN memory_metadata md ON md.memory_id=m.id
-			WHERE ${clauses.join(" AND ")} ORDER BY ${searchOrdering(query)} LIMIT ?`)
-			.all(...parameters, limit) as unknown as MemoryRow[];
+			WHERE ${clauses.join(" AND ")} ORDER BY ${searchOrdering(query)} LIMIT ? OFFSET ?`)
+			.all(...parameters, limit, offset) as unknown as MemoryRow[];
 		if (query.types?.length === 1 && query.types[0] === "working" && query.order === undefined) rows.reverse();
 		return rows.map((row) => this.hydrate(row));
 	}

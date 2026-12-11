@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { Type } from "@earendil-works/pi-ai";
 import {
@@ -13,10 +14,18 @@ import {
 	type ToolDefinition,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
+import { createTwoFilesPatch } from "diff";
 import type { DockerSandboxBroker } from "./broker.ts";
 import type { SandboxConfig } from "./config.ts";
 import type { SandboxToolName } from "./protocol.ts";
-import { createPytestExecutor, MAX_PYTEST_TARGETS, type PytestConfig, type PytestEvidence, type PytestResult } from "./pytest.ts";
+import {
+	createPytestExecutor,
+	MAX_PYTEST_TARGETS,
+	type PytestConfig,
+	type PytestEvidence,
+	type PytestResult,
+} from "./pytest.ts";
+import { pytestPatchHash } from "./task-evidence.ts";
 
 type ToolParameters = Record<string, unknown>;
 
@@ -33,6 +42,20 @@ export function registerSandboxTools(
 		execute: async (id, input, signal) => executeRead(broker, workspace, id, input, signal),
 	});
 
+	async function approve(
+		path: string,
+		before: Buffer,
+		after: string,
+		confirm: (title: string, message: string) => Promise<boolean>,
+	) {
+		if (!before.equals(Buffer.from(before.toString("utf8"))) || before.includes(0))
+			throw Error("仅支持预览 UTF-8 文本修改。");
+		const diff = createTwoFilesPatch("a/" + path, "b/" + path, before.toString("utf8"), after, "", "");
+		if (diff.length > 64000) throw Error("本次修改过大，请拆分后再审批。");
+		if (!(await confirm("批准本次代码修改？", diff))) throw Error("用户拒绝了本次修改");
+		return createHash("sha256").update(before).digest("hex");
+	}
+	const preview = process.env.PI_ENHANCED_DESKTOP_APPROVAL === "1";
 	const write = createWriteToolDefinition(workspace);
 	pi.registerTool({
 		...write,
@@ -41,6 +64,7 @@ export function registerSandboxTools(
 			createWriteToolDefinition(workspace, {
 				operations: {
 					mkdir: async (absolutePath) => {
+						if (preview) return; // Desktop repairs target existing selected source files.
 						await broker.request(
 							"write",
 							"mkdir",
@@ -49,10 +73,35 @@ export function registerSandboxTools(
 						);
 					},
 					writeFile: async (absolutePath, content) => {
+						const path = broker.toRelative(absolutePath);
+						let expectedHash: string | null | undefined;
+						if (preview) {
+							const { exists } = (await broker.request(
+								"write",
+								"exists",
+								{ path },
+								{ requestId: id + ":exists", signal },
+							)) as { exists: boolean };
+							const row = exists
+								? ((await broker.request(
+										"write",
+										"read_file",
+										{ path },
+										{ requestId: id + ":preview", signal },
+									)) as { base64: string })
+								: undefined;
+							const hash = await approve(
+								path,
+								row ? Buffer.from(row.base64, "base64") : Buffer.alloc(0),
+								content,
+								(title, message) => ctx.ui.confirm(title, message),
+							);
+							expectedHash = exists ? hash : null;
+						}
 						await broker.request(
 							"write",
 							"write_file",
-							{ path: broker.toRelative(absolutePath), content },
+							{ path, content, ...(expectedHash !== undefined ? { expectedHash } : {}) },
 							{ requestId: `${id}:write`, signal },
 						);
 					},
@@ -64,8 +113,9 @@ export function registerSandboxTools(
 	pi.registerTool({
 		...edit,
 		description: descriptions.edit ?? edit.description,
-		execute: async (id, input, signal, onUpdate, ctx) =>
-			createEditToolDefinition(workspace, {
+		execute: async (id, input, signal, onUpdate, ctx) => {
+			const originals = new Map<string, Buffer>();
+			return createEditToolDefinition(workspace, {
 				operations: {
 					access: async (absolutePath) => {
 						await broker.request(
@@ -82,18 +132,34 @@ export function registerSandboxTools(
 							{ path: broker.toRelative(absolutePath) },
 							{ requestId: `${id}:read`, signal },
 						)) as { base64: string };
-						return Buffer.from(result.base64, "base64");
+						const bytes = Buffer.from(result.base64, "base64");
+						if (preview) originals.set(absolutePath, bytes);
+						return bytes;
 					},
 					writeFile: async (absolutePath, content) => {
 						await broker.request(
 							"edit",
 							"write_file",
-							{ path: broker.toRelative(absolutePath), content },
+							{
+								path: broker.toRelative(absolutePath),
+								content,
+								...(preview
+									? {
+											expectedHash: await approve(
+												broker.toRelative(absolutePath),
+												originals.get(absolutePath)!,
+												content,
+												(title, message) => ctx.ui.confirm(title, message),
+											),
+										}
+									: {}),
+							},
 							{ requestId: `${id}:write`, signal },
 						);
 					},
 				},
-			}).execute(id, input, signal, onUpdate, ctx),
+			}).execute(id, input, signal, onUpdate, ctx);
+		},
 	});
 
 	const find = createFindToolDefinition(workspace);
@@ -184,7 +250,7 @@ export function registerPytestTool(
 		usedDefaultTargets: boolean,
 	) => ((evidence: PytestEvidence, result: PytestResult) => void) | undefined,
 ): void {
-	const execute = createPytestExecutor(config, policy);
+	const execute = createPytestExecutor(config, policy, false, observe !== undefined);
 	pi.registerTool({
 		name: "run_tests",
 		label: "Run pytest",
@@ -194,7 +260,7 @@ export function registerPytestTool(
 			{ targets: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: MAX_PYTEST_TARGETS })) },
 			{ additionalProperties: false },
 		),
-		async execute(id, params, signal) {
+		async execute(id, params, signal, onUpdate) {
 			if (!isActive())
 				return {
 					content: [{ type: "text", text: "Test session is no longer active." }],
@@ -202,10 +268,13 @@ export function registerPytestTool(
 					isError: true,
 				};
 			const record = begin?.(id, params.targets === undefined);
+			let patchHash: string | undefined;
+			const requested = params.targets ?? [...policy.tests];
 			const result = await execute(
-				params.targets ?? [...policy.tests],
+				requested,
 				signal,
 				(evidence, result) => {
+					patchHash = pytestPatchHash(evidence.files);
 					// Task storage may close during a run. Missing evidence leaves the step pending.
 					try {
 						record?.(evidence, result);
@@ -214,10 +283,24 @@ export function registerPytestTool(
 					}
 					observe?.(id, evidence);
 				},
+				(phase) => onUpdate?.({ content: [], details: { phase, targets: requested } }),
 			);
+			const { status, targets, exitCode, passed, failed } = result;
+			const failureKind =
+				status === "failed" ? (result.assertionFailuresOnly ? "assertion" : "test-failure") : undefined;
+			// Keep the public output field readable by existing callers. Detailed logs stay in Session details.
+			const output =
+				status === "sandbox_error" || (status === "unsupported" && targets.length === 0)
+					? result.output
+					: (result.diagnostic ?? "");
 			return {
-				content: [{ type: "text", text: JSON.stringify(result) }],
-				details: result,
+				content: [
+					{
+						type: "text",
+						text: JSON.stringify({ status, targets, exitCode, passed, failed, failureKind, output }),
+					},
+				],
+				details: { ...result, patchHash },
 				isError: result.status !== "passed",
 			};
 		},

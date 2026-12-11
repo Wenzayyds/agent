@@ -1,13 +1,21 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ScopedMemoryReader } from "../memory/contracts.ts";
-import type { MemoryAccess } from "../memory/disclosure.ts";
+import { type MemoryAccess, sourceDigest } from "../memory/disclosure.ts";
 import type { ScopedTaskReader } from "../task-manager/contracts.ts";
 import { estimateContextMessages } from "./budget.ts";
-import type { ContextDiagnostics, ContextMessage, ContextModuleConfig, ContextRuntimeState } from "./contracts.ts";
+import type {
+	ContextDiagnostics,
+	ContextMessage,
+	ContextModuleConfig,
+	ContextRuntimeState,
+	ToolOutputProtection,
+} from "./contracts.ts";
 import { injectVerifiedMemory } from "./memory-source.ts";
-import { contextPageText, offloadProjection, restoreContextPage } from "./offload.ts";
-import { selectContextMessages } from "./selector.ts";
+import { contextPageText, restoreContextPage, type StoredToolResult, storedResults } from "./offload.ts";
+import { processToolOutputs } from "./tool-output.ts";
+import { selectWithReferenceCatalog } from "./reference-catalog.ts";
 import { POLICY, RESTORED_CUSTOM_TYPE } from "./source-history.ts";
+import { PERIODIC_MEMORY_ENTRY, periodicTaskState, planPeriodicMemory } from "./periodic-memory.ts";
 import { injectActiveTask } from "./task-source.ts";
 
 export type ContextReaderProvider = (ctx: ExtensionContext, timeoutMs: number) => Promise<ScopedMemoryReader>;
@@ -60,6 +68,8 @@ export class ContextRuntime {
 		restoreToolActive: boolean,
 		hostRestore?: ContextHostRestore,
 		access?: (ctx: ExtensionContext) => MemoryAccess,
+		appendEntry?: (type: string, data: unknown) => void,
+		onProtection?: (items: readonly ToolOutputProtection[], catalog?: ContextMessage) => void,
 	): Promise<ContextMessage[] | undefined> {
 		const canRestore = restoreToolActive || hostRestore !== undefined;
 		const before = estimateContextMessages(messages);
@@ -82,40 +92,56 @@ export class ContextRuntime {
 		}
 		const epoch = this.epoch;
 		try {
-			let view = messages;
 			let activeTaskId: string | undefined;
-			let offloaded: ReadonlySet<string> | undefined;
-			if (this.offloadEnabled && (canRestore || this.config.memoryInjection.enabled)) {
+			let stored: StoredToolResult[] = [];
+			let taskRevision: number | undefined;
+			if (this.offloadEnabled) {
 				try {
 					activeTaskId = await this.activeTaskId(ctx);
-					if (activeTaskId && canRestore) {
-						const projected = offloadProjection(
-							messages,
-							ctx,
-							activeTaskId,
-							this.config.toolOutput.maximumTextCharacters,
-							hostRestore !== undefined,
-							access?.(ctx),
-						);
-						view = projected.messages;
-						offloaded = projected.offloaded;
+					if (activeTaskId) {
+						const currentAccess = access?.(ctx);
+						if (currentAccess?.task?.taskId === activeTaskId) taskRevision = currentAccess.task.revision;
+						stored = storedResults(ctx, activeTaskId, currentAccess);
 					}
 				} catch {
-					// A missing scope or original keeps the ordinary Context view available.
+					// Incomplete source verification cannot issue a recovery reference.
 				}
 			}
 			if (this.closed || epoch !== this.epoch) return undefined;
-			const selection = selectContextMessages(view, {
+			const channel = hostRestore ? "host" : restoreToolActive ? "tool" : undefined;
+			const prepared = processToolOutputs(messages, {
+				config: this.config.toolOutput,
 				compact: this.config.compaction?.enabled,
-				offloaded,
-				budget: this.config.budget,
-				...(contextWindow === undefined ? {} : { contextWindow }),
-				// Keep redaction active when the original cannot be paged back in.
-				toolOutput:
-					this.offloadEnabled && !canRestore
-						? { ...this.config.toolOutput, maximumTextCharacters: Infinity }
-						: this.config.toolOutput,
+				stored,
+				taskId: activeTaskId,
+				channel,
+				cwd: ctx.cwd,
 			});
+			const { selection, protections, catalog } = selectWithReferenceCatalog(
+				prepared,
+				{
+					compact: this.config.compaction?.enabled,
+					budget: this.config.budget,
+					contextWindow,
+				},
+				before,
+				channel === "tool" && taskRevision !== undefined && this.config.toolOutput.referenceCatalogEntries
+					? {
+						maxEntries: this.config.toolOutput.referenceCatalogEntries,
+						maxCharacters: this.config.toolOutput.referenceCatalogCharacters ?? 1_200,
+						taskRevision,
+						taskId: activeTaskId,
+						historical: stored,
+						minimumSourceCharacters: this.config.toolOutput.maximumTextCharacters,
+					}
+					: undefined,
+			);
+			for (const message of selection.messages) {
+				const proof = prepared.states.get(message)?.protection;
+				if (proof) protections.push(proof);
+			}
+			// Keep the guard even if a later injection fails and Pi falls back to its native transcript.
+			onProtection?.(protections);
 			let output = selection.messages;
 			let injectedMemoryIds: readonly string[] = [];
 			let memoryState: ContextDiagnostics["memoryState"] = "disabled";
@@ -134,7 +160,7 @@ export class ContextRuntime {
 						sessionId: ctx.sessionManager.getSessionId(),
 						branchLeafId: ctx.sessionManager.getLeafId(),
 						branchEntryIds: new Set(ctx.sessionManager.getBranch().map(({ id }) => id)),
-						showContextReferences: canRestore,
+						availableReferences: canRestore ? new Set(stored.map((item) => item.reference)) : undefined,
 					});
 					const exceedsBudget =
 						!this.config.compaction?.enabled &&
@@ -144,6 +170,25 @@ export class ContextRuntime {
 					if (exceedsBudget) taskState = "over-budget";
 					else {
 						output = injection.messages;
+						const carrier = output.find(
+							(message) => message.role === "custom" && message.customType === "pi-enhanced-context-task",
+						);
+						if (carrier?.role === "custom" && typeof carrier.content === "string") {
+							for (const reference of injection.includedReferences ?? []) {
+								const source = stored.find((item) => item.reference === reference);
+								if (source)
+									protections.push({
+										carrier: "checkpoint",
+										reference,
+										hostRestore: channel === "host",
+										toolCallId: source.message.toolCallId,
+										toolName: source.message.toolName,
+										entryId: source.entryId,
+										taskId: activeTaskId,
+										textDigest: sourceDigest(carrier.content),
+									});
+							}
+						}
 						injectedTaskId = injection.injectedTaskId;
 						taskState = injection.state;
 					}
@@ -153,7 +198,84 @@ export class ContextRuntime {
 					fallbackReason ??= "task-reader-unavailable";
 				}
 			}
-			if (this.config.memoryInjection.enabled) {
+			const memoryConfig = this.config.memoryInjection;
+			const firstRound =
+				memoryConfig.periodRounds !== undefined &&
+				messages.findLast((m) => m.role === "user" || m.role === "assistant" || m.role === "toolResult")?.role ===
+					"user";
+			if (
+				memoryConfig.enabled &&
+				memoryConfig.periodRounds !== undefined &&
+				!firstRound &&
+				memoryConfig.judgeEvidence &&
+				appendEntry &&
+				ctx.isProjectTrusted()
+			) {
+				try {
+					const tasks = this.taskReader ?? (await this.acquireTaskReader(ctx));
+					const reader = this.reader ?? (await this.acquireReader(ctx));
+					const task = await tasks.getActive();
+					const sessionId = ctx.sessionManager.getSessionId();
+					const branch = ctx.sessionManager.getBranch();
+					const planned =
+						task &&
+						planPeriodicMemory({
+							task,
+							sessionId,
+							branch,
+							periodRounds: memoryConfig.periodRounds,
+							maximumQueries: memoryConfig.maximumPeriodicQueries,
+							cooldownRounds: memoryConfig.cooldownRounds ?? 1,
+						});
+					if (planned && !this.closed && this.epoch === epoch) {
+						const checkEvidenceSession = () => {
+							const current = tasks.getActiveNow?.();
+							if (
+								this.closed ||
+								this.epoch !== epoch ||
+								current?.taskId !== task.taskId ||
+								current.revision !== task.revision ||
+								current.status !== task.status ||
+								current.sessionId !== sessionId ||
+								current.branchLeafId !== task.branchLeafId ||
+								(task.branchLeafId && !ctx.sessionManager.getBranch().some((e) => e.id === task.branchLeafId))
+							)
+								throw new Error("Inactive task");
+						};
+						checkEvidenceSession();
+						appendEntry(PERIODIC_MEMORY_ENTRY, planned.record);
+						const result = await injectVerifiedMemory({
+							messages: output,
+							reader,
+							config: memoryConfig,
+							projectRoot: ctx.cwd,
+							taskId: task.taskId,
+							sessionId,
+							periodicTask: { taskId: task.taskId, revision: task.revision, branchLeafId: task.branchLeafId },
+							evidenceQuery: planned.query,
+							checkEvidenceSession,
+							excludeEvidenceIds: planned.priorRecordIds,
+						});
+						checkEvidenceSession();
+						const fits =
+							!this.config.compaction?.enabled ||
+							selection.targetEstimatedTokens === null ||
+							estimateContextMessages(result.messages) <= selection.targetEstimatedTokens;
+						if (fits) {
+							output = result.messages;
+							injectedMemoryIds = result.injectedMemoryIds;
+							memoryState = result.state;
+							appendEntry(PERIODIC_MEMORY_ENTRY, {
+								...planned.record,
+								recordIds: result.evidenceRevisionKeys ?? injectedMemoryIds,
+							});
+						}
+					}
+				} catch {
+					memoryState = "unavailable";
+					fallbackReason = "memory-reader-unavailable";
+				}
+			} else if (memoryConfig.enabled && (memoryConfig.periodRounds === undefined || firstRound)) {
 				try {
 					const reader = this.reader ?? (await this.acquireReader(ctx));
 					if (this.closed || epoch !== this.epoch) return undefined;
@@ -174,6 +296,31 @@ export class ContextRuntime {
 						output = injection.messages;
 						injectedMemoryIds = injection.injectedMemoryIds;
 						memoryState = injection.state;
+						if (firstRound && memoryConfig.judgeEvidence && appendEntry && ctx.isProjectTrusted()) {
+							const tasks = this.taskReader ?? (await this.acquireTaskReader(ctx));
+							const task = tasks.getActiveNow?.();
+							if (
+								task &&
+								(task.status === "running" || task.status === "verifying") &&
+								(injection.evidenceRevisionKeys?.length ||
+									!ctx.sessionManager
+										.getBranch()
+										.some(
+											(e) =>
+												e.type === "custom" &&
+												e.customType === PERIODIC_MEMORY_ENTRY + ".automatic" &&
+												(e.data as { taskId?: string } | undefined)?.taskId === task.taskId,
+										)) &&
+								task.sessionId === ctx.sessionManager.getSessionId() &&
+								(task.branchLeafId === null ||
+									ctx.sessionManager.getBranch().some((e) => e.id === task.branchLeafId))
+							)
+								appendEntry(PERIODIC_MEMORY_ENTRY + ".automatic", {
+									taskId: task.taskId,
+									...periodicTaskState(task),
+									recordIds: injection.evidenceRevisionKeys ?? [],
+								});
+						}
 					}
 				} catch {
 					this.reader = undefined;
@@ -221,7 +368,7 @@ export class ContextRuntime {
 				removedMessages: selection.removedMessages,
 				truncatedToolResults: selection.truncatedToolResults,
 				offloadedToolResults: output.filter(
-					(message) => message.role === "toolResult" && offloaded?.has(message.toolCallId),
+					(message) => prepared.states.get(message)?.representation === "offloaded",
 				).length,
 				preservedUnsafeGroups: selection.preservedUnsafeGroups,
 				injectedMemoryIds,
@@ -232,6 +379,7 @@ export class ContextRuntime {
 				...(fallbackReason ? { fallbackReason } : {}),
 				generation: this.generation,
 			};
+			onProtection?.(protections, catalog && output.includes(catalog) ? catalog : undefined);
 			return output;
 		} catch {
 			this.lastValue = {
@@ -263,6 +411,7 @@ export class ContextRuntime {
 		return !this.closed &&
 			epoch === this.epoch &&
 			task?.sessionId === ctx.sessionManager.getSessionId() &&
+			["queued", "running", "paused", "blocked", "verifying", "needs_reconciliation"].includes(task.status) &&
 			(task.branchLeafId === null || ctx.sessionManager.getBranch().some(({ id }) => id === task.branchLeafId))
 			? task.taskId
 			: undefined;

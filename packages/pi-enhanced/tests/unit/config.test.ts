@@ -27,7 +27,7 @@ afterEach(() => {
 });
 
 describe("P0 shared configuration regression", () => {
-	it("keeps all four modules disabled by default and independently switchable", () => {
+	it("keeps untrusted defaults disabled and honours independent global switches", () => {
 		const loaders = {
 			"mcp-policy": loadMcpPolicyConfig,
 			memory: loadMemoryConfig,
@@ -54,6 +54,27 @@ describe("P0 shared configuration regression", () => {
 });
 
 describe("P2-8 memory intelligence configuration", () => {
+	it("requires an operator-configured endpoint for explicit evidence selection", () => {
+		const root = tempDir();
+		const options = { agentDir: join(root, "agent"), cwd: root, projectTrusted: true };
+		const evidenceSelection = { mode: "full", endpoint: "http://127.0.0.1:11434/v1", model: "local-model" };
+		const cfg = { modules: { memory: { enabled: true, evidenceSelection } } };
+		writeJson(join(options.agentDir, ENHANCED_CONFIG_FILE), cfg);
+		expect(loadMemoryConfig(options)).toMatchObject({ errors: [], config: { evidenceSelection } });
+		writeJson(join(options.agentDir, ENHANCED_CONFIG_FILE), {modules:{memory:{enabled:true,evidenceSelection:{...evidenceSelection, endpoint:"session"}}}});
+		expect(loadMemoryConfig(options)).toMatchObject({errors: [], config:{evidenceSelection:{endpoint:"session"}}});
+		writeJson(join(root, ".pi", ENHANCED_CONFIG_FILE), cfg);
+		expect(loadMemoryConfig(options).errors.length).toBeGreaterThan(0);
+	});
+	it("starts hybrid Memory and automatic Context recall in trusted projects unless explicitly disabled", () => {
+		const root = tempDir();
+		const options = { agentDir: join(root, "agent"), cwd: root, projectTrusted: true };
+		expect(loadMemoryConfig(options).config).toMatchObject({ enabled: true, intelligence: { enabled: true, mode: "hybrid", backend: "e5-qdrant" } });
+		expect(loadContextConfig(options).config).toMatchObject({ enabled: true, mode: "select", memoryInjection: { enabled: true } });
+		writeJson(join(root, ".pi", ENHANCED_CONFIG_FILE), { modules: { memory: { enabled: false }, context: { enabled: false } } });
+		expect(loadMemoryConfig(options).config.enabled).toBe(false);
+		expect(loadContextConfig(options).config.enabled).toBe(false);
+	});
 	it("enables hybrid E5 retrieval with configurable decay when Memory is enabled", () => {
 		const root = tempDir();
 		const path = join(root, ENHANCED_CONFIG_FILE);
@@ -176,6 +197,16 @@ describe("P3 Context configuration", () => {
 				memoryInjection: { enabled: true, maximumRecords: 2, readerTimeoutMs: 100 },
 			},
 		);
+	});
+
+	it.each(["periodRounds","cooldownRounds","maximumPeriodicQueries"])("rejects the periodic option %s from a repository",key=>{
+		const root = tempDir();
+		const agentDir=join(root,"agent");
+		writeJson(join(agentDir, ENHANCED_CONFIG_FILE),{modules:{context:{enabled:true,memoryInjection:{judgeEvidence:true}}}});
+		writeJson(join(root,".pi",ENHANCED_CONFIG_FILE),{modules:{context:{enabled:true,memoryInjection:{[key]:1}}}});
+		const result=loadContextConfig({agentDir,cwd:root,projectTrusted:true});
+		expect(result.config.enabled).toBe(false);
+		expect(result.errors.join(" ")).toContain("global");
 	});
 
 	it("fails Context closed for unknown or out-of-range settings", () => {

@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerAdaptiveRouter } from "../ccr/adaptive.ts";
+import { CONTEXT_RESTORE } from "../context/source-history.ts";
 import { isKnowledgeTool } from "../knowledge/tools.ts";
 import { DockerSandboxBroker } from "./broker.ts";
 import { loadSandboxConfig, type SandboxConfig } from "./config.ts";
@@ -41,7 +42,9 @@ export function createSandboxExtension(
 	adaptive = false,
 	registerTests?: (pi: ExtensionAPI, config: SandboxConfig, isActive: () => boolean) => void,
 	fileToolDescriptions?: Partial<Record<SandboxToolName, string>>,
-	toolScope?: { reads: readonly string[]; edits: readonly string[]; readonlyMcpTool?: `mcp__${string}__${string}` },
+	toolScope?: { reads: readonly string[]; edits: readonly string[]; readonlyMcpTool?: `mcp__${string}__${string}`; onDenied?: (tool: string) => void },
+	hostHandoffTool?: "finish_repair",
+	knowledgePaging?: true,
 ): (pi: ExtensionAPI) => void {
 	return (pi) => {
 		let broker: DockerSandboxBroker | undefined;
@@ -71,8 +74,9 @@ export function createSandboxExtension(
 						},
 					)
 				: undefined;
+		const canPageKnowledge = () => !!(broker && config?.trusted && config.readonlyKnowledgeTools && knowledgePaging);
 		pi.events.on(SANDBOX_RESTORE_CHECK, (deny) => {
-			if ((broker || adaptive) && typeof deny === "function") deny();
+			if ((broker || adaptive) && !canPageKnowledge() && typeof deny === "function") deny();
 		});
 		pi.on("tool_call", (event) => {
 			if (toolScope) {
@@ -82,12 +86,16 @@ export function createSandboxExtension(
 					(event.toolName === "edit" && typeof path === "string" && toolScope.edits.includes(path)) ||
 					event.toolName === toolScope.readonlyMcpTool ||
 					(config?.readonlyKnowledgeTools && isKnowledgeTool(event.toolName));
-				if (!broker || !config?.trusted || !allowed)
+				if (!broker || !config?.trusted || !allowed) {
+					toolScope.onDenied?.(event.toolName);
 					return { block: true, reason: "Tool or path outside the configured Sandbox scope" };
+				}
 				return;
 			}
 			if (adaptive && (!broker || !runTestsActive || !config?.trusted))
 				return { block: true, reason: "CCR auto requires a trusted Sandbox and pytest policy" };
+			if (broker && config?.trusted && hostHandoffTool && event.toolName === hostHandoffTool) return;
+			if (event.toolName === CONTEXT_RESTORE && canPageKnowledge()) return;
 			if (
 				broker &&
 				!sandboxToolAllowed(

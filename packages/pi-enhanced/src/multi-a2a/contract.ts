@@ -1,4 +1,5 @@
 import { Role, type SendMessageRequest, type Task } from "@a2a-js/sdk";
+import type { FrozenTestSuite } from "../multi-local/frozen-suite.ts";
 import { type DelegatedTask, type Diagnosis, digest, type TestReport } from "../multi-local/protocol.ts";
 import type { PytestSnapshot } from "../sandbox/task-evidence.ts";
 
@@ -10,6 +11,7 @@ const hash = /^[a-f0-9]{64}$/u;
 const targetPattern = /^(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*\/)*[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.py(?:::[A-Za-z_]\w*){0,2}$/u;
 
 export interface RemoteTestIntent {
+	suiteId?: string;
 	schemaVersion: 1;
 	parentTaskId: string;
 	subtaskId: string;
@@ -21,7 +23,29 @@ export interface RemoteTestIntent {
 	deadline: number;
 }
 
+// The local trusted checkpoint supplies long artifacts without increasing A2A transport limits.
+export function remoteSuiteArtifact(
+	suite: Pick<FrozenTestSuite, "suiteId" | "version" | "criteriaVersion" | "criteria" | "files">,
+) {
+	const files = suite.files.map((file) => ({
+		source: file.source,
+		path: file.path,
+		sha256: file.sha256,
+		mapping: file.mapping,
+		...(file.source === "generated" && { content: file.content }),
+	}));
+	const inline = { criteria: suite.criteria, files };
+	return {
+		suiteId: suite.suiteId,
+		version: suite.version,
+		criteriaVersion: suite.criteriaVersion,
+		manifestHash: digest(inline),
+		...(Buffer.byteLength(JSON.stringify(inline)) <= 2048 && { inline }),
+	};
+}
+
 export interface RemoteTestArtifact {
+	suiteArtifact?: ReturnType<typeof remoteSuiteArtifact>;
 	schemaVersion: 1;
 	remoteA2ATaskId: string;
 	intent: RemoteTestIntent;
@@ -52,7 +76,12 @@ export function validateConnection(value: A2AConnection): void {
 		throw new Error("MA2_CONNECTION_INVALID");
 }
 
-export function testIntent(operation: DelegatedTask, snapshot: PytestSnapshot, target: string): RemoteTestIntent {
+export function testIntent(
+	operation: DelegatedTask,
+	snapshot: PytestSnapshot,
+	target: string,
+	suite?: Pick<FrozenTestSuite, "suiteId">,
+): RemoteTestIntent {
 	return {
 		schemaVersion: 1,
 		parentTaskId: operation.parentTaskId,
@@ -68,6 +97,7 @@ export function testIntent(operation: DelegatedTask, snapshot: PytestSnapshot, t
 		},
 		target,
 		deadline: operation.deadline,
+		...(suite && { suiteId: suite.suiteId }),
 	};
 }
 
@@ -75,7 +105,8 @@ export function parseIntent(input: unknown): RemoteTestIntent | undefined {
 	if (!input || typeof input !== "object") return;
 	const v = input as RemoteTestIntent;
 	if (
-		Object.keys(v).length !== 9 ||
+		Object.keys(v).length !== (Object.hasOwn(v, "suiteId") ? 10 : 9) ||
+		(Object.hasOwn(v, "suiteId") && (typeof v.suiteId !== "string" || !hash.test(v.suiteId))) ||
 		v.schemaVersion !== 1 ||
 		![v.parentTaskId, v.subtaskId].every((value) => typeof value === "string" && uuid.test(value)) ||
 		![v.operationId, v.attemptId, v.projectId].every((value) => typeof value === "string" && hash.test(value)) ||
@@ -104,6 +135,7 @@ export function parseIntent(input: unknown): RemoteTestIntent | undefined {
 		snapshot: { workspaceId, patchHash, testHash, policyHash },
 		target,
 		deadline,
+		...(v.suiteId && { suiteId: v.suiteId }),
 	};
 }
 

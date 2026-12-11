@@ -1,5 +1,6 @@
 import {
 	isVisibleVerifiedMemory,
+	MAX_MEMORY_QUERY_LENGTH,
 	type MemoryRecord,
 	type MemoryVisibility,
 	matchesMemoryQuery,
@@ -8,16 +9,16 @@ import {
 	type ScopedMemoryReader,
 	sameMemoryRevision,
 } from "../memory/contracts.ts";
-import { MEMORY_CUSTOM_TYPE, memorySourceDetails } from "../memory/disclosure.ts";
+import { MEMORY_CUSTOM_TYPE, memoryReference, memorySourceDetails } from "../memory/disclosure.ts";
+import { renderEvidenceToolResult } from "../memory/evidence-tool.ts";
 import { redactMemoryOutput, truncateMemoryOutput } from "../memory/output-safety.ts";
 import { searchMemoryReferences } from "../memory/reference-search.ts";
 import type { ContextMemoryInjectionConfig, ContextMessage } from "./contracts.ts";
 
-const MAX_QUERY_CHARACTERS = 500;
-
 export interface MemoryInjectionResult {
 	messages: ContextMessage[];
 	injectedMemoryIds: readonly string[];
+	evidenceRevisionKeys?: readonly string[];
 	state: "ready" | "skipped";
 	errorCode?: "memory-unavailable";
 }
@@ -29,6 +30,10 @@ interface MemoryInjectionOptions {
 	projectRoot: string;
 	taskId?: string;
 	sessionId?: string;
+	evidenceQuery?: string;
+	checkEvidenceSession?: () => void;
+	periodicTask?: { taskId: string; revision: number; branchLeafId: string | null };
+	excludeEvidenceIds?: readonly string[];
 }
 
 export async function injectVerifiedMemory(options: MemoryInjectionOptions): Promise<MemoryInjectionResult> {
@@ -53,12 +58,77 @@ async function collectMemoryInjection(
 ): Promise<MemoryInjectionResult> {
 	const userIndex = findLatestUser(messagesWithoutMemory);
 	if (userIndex < 0) return { messages: messagesWithoutMemory, injectedMemoryIds: [], state: "skipped" };
-	const query = userText(messagesWithoutMemory[userIndex]).trim().slice(0, MAX_QUERY_CHARACTERS);
+	const query = userText(messagesWithoutMemory[userIndex]).trim().slice(0, MAX_MEMORY_QUERY_LENGTH);
 	if (!query) return { messages: messagesWithoutMemory, injectedMemoryIds: [], state: "skipped" };
 	const visibility = (await options.reader.visibility?.()) ?? { taskId: options.taskId, sessionId: options.sessionId };
+	if (options.config.judgeEvidence) {
+		const empty = { messages: messagesWithoutMemory, injectedMemoryIds: [], state: "ready" as const };
+		if (
+			!options.reader.searchEvidence ||
+			(!options.evidenceQuery &&
+				messagesWithoutMemory.slice(userIndex + 1).some((m) => m.role === "assistant" || m.role === "toolResult"))
+		)
+			return empty;
+		const result = await options.reader.searchEvidence(
+			{
+				text: options.evidenceQuery ?? query,
+				automatic: true,
+				limit: options.config.maximumRecords,
+				visibility,
+				conditions: visibility.conditions,
+			},
+			options.config.maximumTextCharacters,
+			options.checkEvidenceSession,
+		);
+		const view = result.details.retrieval.evidenceView;
+		if (view.status !== "judged") return empty;
+		const history = collectVisibleText(messagesWithoutMemory);
+		const cells = view.cells.filter(
+			(cell) =>
+				!options.excludeEvidenceIds?.includes(cell.candidateId) &&
+				!options.excludeEvidenceIds?.includes(`${cell.candidateId}@${cell.revision}`) &&
+				!history.includes(normalize(cell.quote)),
+		);
+		const rows: MemoryRecord[] = [];
+		for (const ref of result.details.memoryReferences) {
+			const row = await options.reader.get(ref.memoryId, visibility);
+			if (
+				row &&
+				JSON.stringify(memoryReference(row, visibility, true)) === JSON.stringify(ref) &&
+				cells.some((cell) => cell.candidateId === row.id && cell.revision === row.revision)
+			)
+				rows.push(row);
+		}
+		if (!rows.length) return empty;
+		const recipe = { ...view, cells, maximumCharacters: options.config.maximumTextCharacters };
+		const content = renderEvidenceToolResult(rows, options.projectRoot, recipe, options.config.maximumTextCharacters);
+		if (!JSON.parse(content).cells?.length) return empty;
+		const messages = [...messagesWithoutMemory];
+		messages.splice(userIndex, 0, {
+			role: "custom",
+			customType: MEMORY_CUSTOM_TYPE,
+			content,
+			display: false,
+			details: {
+				...memorySourceDetails(rows, visibility, content, true),
+				retrieval: { evidenceView: recipe },
+				...(options.periodicTask && { periodicTask: options.periodicTask }),
+				maximumTextCharacters: options.config.maximumTextCharacters,
+			},
+			timestamp: messagesWithoutMemory[userIndex].timestamp,
+		});
+		return {
+			messages,
+			injectedMemoryIds: rows.map((row) => row.id),
+			evidenceRevisionKeys: rows.map((row) => `${row.id}@${row.revision}`),
+			state: "ready",
+		};
+	}
 	const { records } = await searchMemoryReferences(query, (text) =>
 		options.reader.search({
 			text,
+			...(text !== query && { originalQuestion: query }),
+			automatic: true,
 			limit: options.config.maximumRecords,
 			visibility,
 			conditions: visibility.conditions,
@@ -78,7 +148,12 @@ async function collectMemoryInjection(
 			!matchesMemoryQuery(current, { text: query, conditions: confirmedVisibility.conditions })
 		)
 			continue;
-		if (visibleText.includes(normalize(current.content))) continue;
+		const value = current.data?.value;
+		if (
+			visibleText.includes(normalize(current.content)) &&
+			(value === undefined || visibleText.includes(normalize(`${current.subjectKey}=${JSON.stringify(value)}`)))
+		)
+			continue;
 		selected.push(current);
 	}
 	if (selected.length === 0) return { messages: messagesWithoutMemory, injectedMemoryIds: [], state: "ready" };

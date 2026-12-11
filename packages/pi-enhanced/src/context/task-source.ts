@@ -7,6 +7,7 @@ const ACTIVE_STATUSES = new Set(["queued", "running", "paused", "blocked", "veri
 
 export interface TaskInjectionResult {
 	messages: ContextMessage[];
+	includedReferences?: readonly string[];
 	injectedTaskId?: string;
 	state: "ready" | "skipped";
 }
@@ -19,7 +20,7 @@ export async function injectActiveTask(options: {
 	sessionId: string;
 	branchLeafId: string | null;
 	branchEntryIds?: ReadonlySet<string>;
-	showContextReferences?: boolean;
+	availableReferences?: ReadonlySet<string>;
 }): Promise<TaskInjectionResult> {
 	if (options.messages.some((message) => message.role === "custom" && message.customType === TASK_CUSTOM_TYPE)) {
 		return { messages: [...options.messages], state: "skipped" };
@@ -38,6 +39,9 @@ export async function injectActiveTask(options: {
 	const pending = current.steps
 		.filter((step) => !["completed", "failed", "skipped"].includes(step.status))
 		.slice(0, 20);
+	const checkpointReferences = (current.checkpointContextReferences ?? [])
+		.filter((ref) => options.availableReferences?.has(ref))
+		.slice(-5);
 	const body = truncateMemoryOutput(
 		redactMemoryOutput(
 			[
@@ -46,9 +50,7 @@ export async function injectActiveTask(options: {
 				`goal=${current.goal}`,
 				`checkpoint=${current.checkpointId ?? "none"} checkpointRevision=${current.checkpointRevision ?? "none"}`,
 				`needsReconciliation=${current.reconciliationCount}`,
-				...(options.showContextReferences
-					? (current.checkpointContextReferences ?? []).slice(-5).map((ref) => `contextReference=${ref}`)
-					: []),
+				...checkpointReferences.map((ref) => `contextReference=${ref}`),
 				...pending.map(
 					(step) =>
 						`stepId=${step.stepId} status=${step.status} dependsOn=${step.dependsOn.join(",") || "none"} title=${step.title} expected=${step.expectedOutcome}`,
@@ -74,7 +76,13 @@ export async function injectActiveTask(options: {
 	};
 	const messages = [...options.messages];
 	messages.splice(userIndex, 0, injection);
-	return { messages, injectedTaskId: current.taskId, state: "ready" };
+	const lines = new Set(body.split("\n"));
+	return {
+		messages,
+		injectedTaskId: current.taskId,
+		state: "ready",
+		includedReferences: checkpointReferences.filter((ref) => lines.has(`contextReference=${ref}`)),
+	};
 }
 
 function sameInjectableTask(

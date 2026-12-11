@@ -1,0 +1,44 @@
+{
+  "corpus": [
+    ["museum_reader", "The museum audio guide loads its narration tracks from the gallery-voice bucket."],
+    ["museum_subtitles", "The museum audio guide displays Spanish subtitles when a narration track has no transcript."],
+    ["telescope_days", "望远镜控制台将观测预约记录保留 45 天。"],
+    ["telescope_owner", "望远镜控制台把观测预约的取消通知发给当班天文学家。"],
+    ["bread_key", "The bakery scanner rejects duplicate bread batches by comparing the oven number and the baking date."],
+    ["bread_print", "When the bakery label printer is offline, the scanner stores unfinished labels in the bread-print-later queue."],
+    ["ferry_gate", "The ferry terminal stops accepting bicycles ten minutes before departure."],
+    ["ferry_cost", "The ferry terminal charges 3 euros per bicycle."],
+    ["seed_shelf", "种子库把向日葵样本放在冷柜 B7。"],
+    ["seed_scan", "种子库在每周四盘点向日葵样本。"],
+    ["atlas_units", "The star atlas exporter writes angular distances in arcseconds."],
+    ["atlas_name", "The star atlas exporter gives each output file the .starmap suffix."]
+  ],
+  "positive": [
+    ["s1", "博物馆语音导览从哪个桶加载讲解音轨？", ["museum_reader"]],
+    ["s2", "What subtitles does the museum guide show if a narration track has no transcript?", ["museum_subtitles"]],
+    ["s3", "How long are observation bookings kept on the telescope console?", ["telescope_days"]],
+    ["s4", "望远镜观测预约取消后，谁会收到通知？", ["telescope_owner"]],
+    ["s5", "面包批次去重时，扫描器比对哪两项信息？", ["bread_key"]],
+    ["s6", "Which queue holds unfinished bakery labels while the printer is offline?", ["bread_print"]],
+    ["s7", "What unit does the star atlas exporter use for angular distances?", ["atlas_units"]],
+    ["s8", "星图导出文件的后缀是什么？", ["atlas_name"]],
+    ["c1", "渡轮开航前多久停止接收自行车，每辆自行车收费多少？", ["ferry_gate", "ferry_cost"]],
+    ["c2", "种子库存放向日葵样本的冷柜编号是什么，每周哪一天盘点？", ["seed_shelf", "seed_scan"]]
+  ],
+  "near": [
+    ["n1", "博物馆语音导览的讲解音轨使用哪种音频编码？"],
+    ["n2", "How many observation bookings can the telescope console accept per night?"],
+    ["n3", "面包标签打印机离线后，过多少秒会重试？"],
+    ["n4", "Does the ferry terminal collect the bicycle fee in cash or by card?"],
+    ["n5", "向日葵样本的冷柜设定在多少摄氏度？"],
+    ["n6", "Which checksum algorithm does the star atlas exporter use for its output files?"]
+  ],
+  "far": [
+    ["f1", "陶瓷杯上的茶渍怎么洗？"],
+    ["f2", "What makes an oboe sound different from a clarinet?"],
+    ["f3", "雷雨后的空气为什么有特别的气味？"],
+    ["f4", "How does a tailor measure sleeve length?"],
+    ["f5", "围棋里什么叫打劫？"],
+    ["f6", "Why does sourdough rise slowly in a refrigerator?"]
+  ]
+}

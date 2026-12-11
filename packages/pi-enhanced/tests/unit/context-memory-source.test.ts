@@ -92,3 +92,13 @@ describe("P3 verified Memory injection", () => {
 	});
 
 });
+
+it("withholds automatic evidence when the judged reader is unavailable", async () => {
+	const row = record();
+	const reader = { search: async () => [row], get: async () => row, getCore: async () => null };
+	const result = await injectVerifiedMemory({
+		messages: [{ role: "user", content: "deployment", timestamp: 1 }],
+		reader, config: { ...config, judgeEvidence: true }, projectRoot: "C:/p",
+	});
+	expect(result.injectedMemoryIds).toEqual([]);
+});

@@ -1,4 +1,8 @@
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { sessionEvidenceJudgeFactory } from "../context/session-evidence-budget.ts";
+import { currentAccess, memoryReference, MEMORY_SEARCH_TOOL } from "./disclosure.ts";
+import { sameMemoryRevision } from "./contracts.ts";
+import { searchEvidenceTool } from "./evidence-tool.ts";
 import { registerMemoryContextPolicy } from "../context/request-policy.ts";
 import { sourceRegistry } from "../context/source-registry.ts";
 import { loadKnowledgeConfig } from "../knowledge/config.ts";
@@ -6,8 +10,12 @@ import { KNOWLEDGE_READ } from "../knowledge/tools.ts";
 import { requestScopedTaskReader } from "../task-manager/reader.ts";
 import { registerMemoryCandidateWriterBroker } from "./candidate-writer.ts";
 import { loadMemoryConfig } from "./config.ts";
+import { localDreamModel } from "./dream-consolidation.ts";
 import { MemoryError } from "./errors.ts";
+import type { createEvidenceJudge } from "./evidence-judge.ts";
+import type { EvidenceSelectionTrace } from "./evidence-selection.ts";
 import {
+	visibleSearch,
 	registerMemoryInteractions,
 	registerSaveFactTool,
 	SAVE_FACT_TOOL,
@@ -41,6 +49,9 @@ function formatStatus(runtime: MemoryRuntime | undefined): string {
 export interface MemoryExtensionOptions {
 	agentDir?: string;
 	openBackend?: OpenMemoryBackend;
+	evidenceJudgeFactory?: typeof createEvidenceJudge;
+	/** Trusted host diagnostic hook; never persisted in tool results or sent to either model. */
+	onEvidenceTrace?: (trace: EvidenceSelectionTrace) => void;
 }
 
 export function createMemoryExtension(options: MemoryExtensionOptions = {}): (pi: ExtensionAPI) => void {
@@ -75,6 +86,9 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 			enabled: loaded.config.enabled,
 			configurationErrors: loaded.errors,
 			intelligenceConfig: loaded.config.intelligence,
+			evidenceSelection: loaded.config.evidenceSelection,
+			evidenceJudgeFactory: options.evidenceJudgeFactory,
+			onEvidenceTrace: options.onEvidenceTrace,
 			governanceConfig: loaded.config.governance,
 			projectTrusted: ctx.isProjectTrusted(),
 			cwd: ctx.cwd,
@@ -136,6 +150,44 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 				registerSaveFactTool(pi, () => runtime, true);
 				factToolRegistered = true;
 			}
+			const policy = next.evidenceSelection;
+			const service = next.backend;
+			const sessionId = ctx.sessionManager.getSessionId();
+			if (policy?.mode === "judge" && service instanceof MemoryService) {
+				next.reader.searchEvidence = async (query, budget, checkTask) => {
+					const checkSession = () => {
+						checkTask?.();
+						if (
+							runtime !== next ||
+							!ctx.isProjectTrusted() ||
+							ctx.sessionManager.getSessionId() !== sessionId ||
+							!pi.getActiveTools().includes(MEMORY_SEARCH_TOOL)
+						) {
+							throw new MemoryError("MEMORY_RUNTIME_CLOSED", "Automatic evidence is unavailable");
+						}
+					};
+					checkSession();
+					return searchEvidenceTool(
+						{
+							config: policy,
+							query,
+							root: next.scope?.rootPath,
+							checkSession,
+							factory: next.evidenceJudgeFactory ?? sessionEvidenceJudgeFactory(pi.events, ctx),
+							cache: next.evidenceCache,
+							search: (scoped, lexicalOnly) => visibleSearch(next, service, scoped, lexicalOnly),
+							readCurrent(observed) {
+								checkSession();
+								const current = currentAccess(pi.events, ctx, pi.getActiveTools()).read(
+									memoryReference(observed, query.visibility ?? {}, true),
+								);
+								return current && sameMemoryRevision(observed, current) ? current : undefined;
+							},
+						},
+						budget,
+					);
+				};
+			}
 			unsubscribeReaderBroker = registerScopedMemoryReaderBroker(pi.events, {
 				reader: next.reader,
 				scope: next.scope,
@@ -165,8 +217,28 @@ function registerMemoryExtension(pi: ExtensionAPI, options: MemoryExtensionOptio
 		}
 	};
 
+	const organize = async (ctx: ExtensionContext) => {
+		const service = runtime?.backend;
+		if (!(service instanceof MemoryService) || !ctx.isProjectTrusted()) return;
+		try {
+			const result = await service.consolidateDreams(
+				localDreamModel(process.env.PI_ENHANCED_DREAM_LOCAL_MODEL || "qwen2.5:7b"),
+				() => runtime?.backend === service && ctx.isProjectTrusted(),
+				true,
+			);
+			if (result.merged || result.candidates.length)
+				ctx.ui.notify(
+					"Auto Dream 合并 " + result.merged + " 条重复记录；待审批经验 " + result.candidates.join(", "),
+					"info",
+				);
+		} catch (err) {
+			ctx.ui.notify("Auto Dream 本轮未完成：" + (err instanceof Error ? err.message : "模型不可用"), "warning");
+		}
+	};
+	pi.on("agent_end", async (_event, ctx) => organize(ctx));
 	pi.on("session_start", async (_event, ctx) => {
 		await start(ctx);
+		await organize(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
