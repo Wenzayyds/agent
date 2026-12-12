@@ -4,6 +4,75 @@ Pi Enhanced 为 Pi 提供六个可独立启停的扩展，包括 MCP Policy、Me
 
 Task Manager 的 SWE-bench 对照使用 `off`、`v1`、`v2` 三种模式。模型执行与官方判分分别启动，真实模型运行需要单独授权。
 
+## 在普通项目中使用 Task Manager V2
+
+将下面的配置合并到可信用户目录的 `~/.pi/agent/pi-enhanced.json`，如设置了 `PI_CODING_AGENT_DIR` 则使用该目录。仅项目配置无法授权 V2 写计划。在需要工作的项目目录启动 Pi，确认项目可信。
+
+```json
+{"modules":{"task-manager":{"mode":"v2","modelPlanTool":true}}}
+```
+
+```bash
+pi --extension /absolute/path/to/packages/pi-enhanced/extensions/task-manager.ts
+```
+
+普通对话可以要求模型先建计划，使用 `/enhanced-task-list` 和 `/enhanced-task-inspect <taskId>` 查看。只读分析步骤用 `verification=none`，完成时显示 `not_required`。缺少执行能力的代码步骤不能凭模型声明通过。普通对话使用 Pi 自身的模型配置，不享有下述独立任务预算，也不能借此启动测试生成。
+
+对非 Python 项目，可在 `/enhanced-task-create` 的步骤中指定 `validation`。已有的 `command_exit` 只认可指定工具、输入摘要和退出码，任务扩展不授予 Shell 权限。`file_sha256` 用 `/enhanced-task-evidence <taskId> <stepId> validate` 核对预期摘要。`{"kind":"human","relativePath":"README.md","reason":"核对安装步骤"}` 用 `/enhanced-task-evidence <taskId> <stepId> attest 审阅说明` 人工确认。文件修改后需重新验收。
+
+### 在隔离副本中修复或开发 Python 代码
+
+启动 Pi 前准备好本地 Docker 文件工具镜像和 pytest 镜像。文件工具默认使用 [固定镜像](src/sandbox/config.ts)，也可由宿主通过 `PI_ENHANCED_SANDBOX_IMAGE` 指定本地镜像 ID。以下示例在 Linux Shell 中读取本机已有的 pytest 镜像。将端口换成受信的 OpenAI Chat Completions 兼容服务端口，使用宿主的安全配置注入 `PI_ENHANCED_MA1_LOCAL_KEY`，不要写入项目或对话。
+
+```bash
+export PI_TEST_PYTEST_IMAGE="$(docker image inspect pi-enhanced-pytest:local --format '{{.Id}}')"
+export PI_ENHANCED_MA1_LOCAL_URL=http://127.0.0.1:8000
+pi --extension /absolute/path/to/packages/pi-enhanced/extensions/task-manager.ts
+```
+
+默认模型为 `deepseek-flash`，输入和输出按每百万 Token 0.30 和 1.20 美元估算。运行前核对本地服务实际模型与费率，必要时按[角色配置](docs/v4-architecture.md#在任务开始前选择-code-和-test-模型)填写两个角色的模型与费率上界。主会话和只读 Test Agent 共用一个账本，默认合计 8 次请求、30,000 Token、0.03 美元、180 秒，每次最多输出 512 Token。费用约束依据宿主提供的费率计算。
+
+下方两个示例的真实模型验收使用了用户配置中的 `"budget":{"tier":"premium"}`（50,000 Token），本地服务转发至 DeepSeek Flash，关闭思考并设置温度为 0。其余限制沿用默认值。网关会为后续编辑和总结预留预算，因此即使当前用量低于总上限，也可能拒绝下一次测试生成请求。
+
+在 Pi 交互界面输入其中一条命令，核对将发送给模型的文件和目标后确认。第一条假定已有 `calc.py`，第二条要求 `new.py` 尚不存在。
+
+```text
+/enhanced-task-run {"goal":"修复 calc.py 的 add_one(n)，对正整数、零和负整数均应返回 n+1。","files":["calc.py"],"editFiles":["calc.py"],"intent":"bug"}
+/enhanced-task-run {"goal":"新建 new.py，实现 add_one(n)，对正整数、零和负整数均应返回 n+1。先实现再测试。","files":[],"editFiles":["new.py"],"newFiles":["new.py"],"intent":"feature"}
+```
+
+- `files` 列出允许复制的源码、测试和支持文件，`editFiles` 仅限业务源码。已有测试也应放进 `files`，可用 `targets` 指定目标。新文件在副本内以占位注释创建。修复需先复现断言失败，新功能可用 `timing=after` 先实现再验证。
+- 主 Agent 使用原有计划工具和 `run_tests {}`。宿主选择活动步骤，按需让 Test Agent 输出完整 pytest 源码，在无网 Docker 中校验、收集、执行和冻结。支持直接函数调用、字面量比较、有限参数化、异常和本地常量 Fixture。拒绝插件、动态执行及不支持的语法。缺少镜像或依赖时停止验证，不在宿主回退执行。该检查不能证明任意不可信 Python 项目都无法干预进程内报告。
+- 每个隔离任务最多执行 3 次正式 pytest，基线与复验共用 90 秒。两个独立的 pytest 步骤各自通过后，还要重跑第一步，因此计划最多安排两个这样的步骤。需要多次修复时，尽量把相关行为放在同一个测试套件中。
+- 未指定目标时，`auto` 可以复用与模块同名、直接导入需求中函数且实际复现断言失败的测试。当需求明确列出多个行为而仅收集到一个测试时，仍请 Test Agent 评估是否需要补测。该判断是启发式筛选，不能证明语义覆盖率。自定义 `python_files` 发现的测试也受写保护。
+- 界面显示任务 ID、隔离目录、测试路径、基线、最终结果、步骤状态和预算。原项目不会自动改写。用 `git diff --no-index -- calc.py <隔离目录>/calc.py` 审阅修改，测试保存在副本的 `pi_task_<步骤ID>/`。任务账本归属于副本，可从发起任务的会话只读查看。验收完成并取回需要的文件后可自行删除该临时副本。
+
+### 查看进度与恢复
+
+在发起任务的可信项目和同一个 Pi 会话分支中执行 `/enhanced-task-inspect <完整任务ID>`。重启后先恢复原 Pi 会话。普通任务也可用 `/enhanced-task-list` 查找。隔离任务按启动时显示的 ID 查询，不跨项目枚举副本。旧副本缺少发起会话记录时，查询会拒绝访问。不要通过修改会话文件补授权。
+
+- 查看 `progress.currentStepId`、`completed/total`、`planRevision` 和 `steps[].dependsOn`。分母会随恢复节点增加。执行完成只代表工作进度。只读分析可显示 `completed + not_required`，需要验收的代码步骤必须有当前版本的证据才能显示 `passed`。代码或测试改变后会显示 `unverified` 和历史收据。最终结果看 `progress.finalVerification`。
+- 先看 `progress.blockedReason`、步骤的 `reason` 和 `replans`。首次断言失败时，主 Agent 可按反馈继续修复。只有同一活动步骤连续 3 次相同只读操作得到相同结果，宿主才提示可提出恢复计划。模型须说明前置问题，提交当前任务和计划版本、目标节点及新增步骤。最多 12 个步骤、2 次重规划、32 次计划更新，每次输入最多 8192 字节。
+- [计划更新](src/task-manager/v2.ts)检查整张 DAG，在 [SQLite 事务](src/task-manager/provider.ts) 中按版本插入恢复节点、给原步骤追加依赖并记录事件。依次执行就绪节点。[Task Service](src/task-manager/service.ts) 只解除此次重规划设置的阻塞。原步骤保留冻结测试，重新验收后还需对最终代码回归。原 Pi Agent Loop 负责工具反馈，Task Manager 管理任务依赖。按需调用的[测试准备](src/multi-local/suite-preparation.ts)和[验证](src/multi-local/test-execution.ts)与 Coordinator 共用，两个角色的消耗由同一个 Gateway 记账。
+- `budget` 显示本任务请求、Token、估算费用、限额、保守占用、预留与截止时间。没有独立账本时为 `null`。查询不请求模型。遇到镜像或依赖缺失，先由用户准备好受控环境。预算耗尽或超时后不能靠恢复增加额度。
+- `recovery.candidate` 只表示存在待核验的恢复点。用 `/enhanced-task-stop` 请求停止，保留原项目、副本、会话、账本和冻结测试。仍在原截止时间内时，在同一会话重复原命令并增加 `"resume":"<任务ID>"`，再次确认。恢复会检查工作区、策略、会话、Checkpoint 和冻结内容。未知写入先人工核对工作区与 Attempt，普通任务可通过 `/enhanced-task-recovery-list`、`/enhanced-task-recover <任务ID>` 预检。无法核实的副作用不自动重放，旧套件或检查点不兼容时停止，不保证任意断点都能继续。
+
+### 两个可复现案例
+
+2026-12-13 在 Windows 宿主和 Docker Desktop Linux 容器中验证。以下命令在仓库根目录运行，使用普通扩展的 `/enhanced-task-run` 和独立临时项目。只用本地 Stub 控制模型回复，真实执行文件修改、生成源码校验、pytest、冻结、恢复节点和最终验收。准备上文的两个 Docker 镜像后即可运行，无需提供模型密钥或 Benchmark 数据。
+
+```bash
+export PI_TEST_PYTEST_IMAGE="$(docker image inspect pi-enhanced-pytest:local --format '{{.Id}}')"
+test -n "$PI_TEST_PYTEST_IMAGE" && npm exec -w packages/pi-enhanced -- vitest run tests/e2e/task-product-flow.test.ts --no-file-parallelism -t 'product (cli-retry|cli-replan)' --reporter=verbose
+```
+
+| 场景 | 无测试的初始项目与需求 | 实测结果 |
+| --- | --- | --- |
+| A · `cli-retry` | `calc.py` 中 `add_one(n)` 返回 n，正数和负数都应加一 | 基线 2 失败，首次修改为 n+2 后仍有 2 失败，依据反馈改成 n+1 后 2 通过。5 次请求，298 个 Stub Token |
+| B · `cli-replan` | `add_one(n)` 调用 `parse(n)+1`，但 `parse` 取了绝对值。要求保留符号 | 基线 1 通过、1 失败。计划 v2 → v3，原步骤等待新增的解析步骤。解析用例先失败，修复后 1 通过，原步骤 2 通过，解析回归 1 通过。8 次请求，484 个 Stub Token |
+
+交互演示可按表中条件准备 `calc.py`，用上面的 bug 命令描述要求。B 再写明 `parse(n)` 应保留正负号。模型可能直接修好，无需重规划。P0 的真实模型记录中，DeepSeek Flash 修复用例从 6 失败到 6 通过，新模块 11 通过。本次未额外调用付费模型，未做官方 Benchmark 评分。工程用例中的重规划由 Stub 触发。首版以受控 Python/pytest 为主，不并行调度 DAG，不自动安装任意依赖，生成测试也不能证明需求覆盖完整。
+
 ## V4 运行模式
 
 普通 `pi` 默认运行 `single`。本地协作和 A2A 都通过显式加载 `/enhanced-multi` 启用，沿用原有扩展、SQLite Task Manager、Gateway 和 Docker。启动环境、角色权限、恢复规则与真实对照数据见 [V4 架构与运行手册](docs/v4-architecture.md)。
@@ -496,8 +565,8 @@ npm run test:sandbox --workspace=@wz-agent/pi-enhanced
 | 档位 | 总 Token 上限 | 用途 |
 | --- | ---: | --- |
 | Economy | 20,000 | 经济模式，适合范围明确的任务 |
-| Standard | 25,000 | 生产默认，适合需要检索、修改和验证的任务 |
-| Premium | 30,000 | 高配模式，由用户显式选择 |
+| Standard | 30,000 | 生产默认，适合需要检索、修改和验证的任务 |
+| Premium | 50,000 | 高配模式，由用户显式选择 |
 
 加载 Pi Enhanced Context 扩展的普通 `pi --provider deepseek --model deepseek-flash` 会话，同时使用原有 DeepSeek 凭据和本地硬预算 Gateway。受控 Runner 使用同一档位定义，支持 `--budget-tier economy|standard|premium`。原有特定实验的授权和限制继续由各自入口校验。
 

@@ -45,7 +45,19 @@ export type RiskClass = (typeof RISK_CLASSES)[number];
 export type EvidenceClass = (typeof EVIDENCE_CLASSES)[number];
 
 export type StepValidation =
-	| { kind: "pytest"; target: string; expectedSha256: string }
+	| { kind: "none" }
+	| { kind: "human"; relativePath: string; reason: string }
+	| { kind: "prepare_pytest"; source: "auto" | "existing" | "generated"; timing: "before" | "after" }
+	| {
+			kind: "pytest";
+			target: string;
+			expectedSha256: string;
+			suiteId?: string;
+			sessionId?: string;
+			checkpoint?: string;
+			policyHash?: string;
+			planRevision?: number;
+	  }
 	| {
 			kind: "command_exit";
 			toolName: "bash" | "powershell";
@@ -76,6 +88,7 @@ export interface TaskRecord {
 }
 
 export interface TaskStep {
+	verificationStatus?: "not_required" | "unverified" | "passed" | "failed" | "unknown";
 	stepId: string;
 	taskId: string;
 	ordinal: number;
@@ -222,7 +235,10 @@ export interface ScopedTaskSummary {
 	checkpointContextReferences?: readonly string[];
 	reconciliationCount: number;
 	observedAt: number;
-	steps: readonly Pick<TaskStep, "stepId" | "title" | "status" | "expectedOutcome" | "dependsOn">[];
+	steps: readonly (Pick<
+		TaskStep,
+		"stepId" | "title" | "status" | "expectedOutcome" | "dependsOn" | "verificationStatus"
+	> & { testTarget?: string; recovery?: boolean; blockedReason?: string })[];
 }
 
 export interface ScopedTaskReader {

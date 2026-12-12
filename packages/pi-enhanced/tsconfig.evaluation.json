@@ -14,6 +14,7 @@
 		"tests/e2e/swebench-policy.test.ts",
 		"tests/unit/swebench.test.ts",
 		"tests/unit/task-v2.test.ts",
+		"tests/e2e/task-product-flow.test.ts",
 		"tests/unit/task-reflection.test.ts",
 		"tests/integration/task-reflection.test.ts",
 		"tests/unit/evaluation-telemetry.test.ts",

@@ -29,70 +29,8 @@ const object = (value: unknown): Record<string, unknown> =>
 const id = (value: unknown): string | null =>
 	typeof value === "string" && value.length > 0 && value.length <= 512 ? value : null;
 
-export interface ReservationDiagnostics {
-	formulaVersion: "utf8_max_in_out_plus4096_v2";
-	requestBodyBytes: number;
-	inputEstimateBytes: number;
-	inputSafetyMarginTokens: number;
-	defaultOutputTokenLimit: number;
-	minimumOutputTokens: number;
-	outputLimitReduced: boolean;
-	requestedOutputTokens: number;
-	outputTokenLimit: number;
-	inputTokenUpperBound: number;
-	candidateReservedTokens: number;
-	candidateReservedCostUsd: number;
-	maxTotalTokens: number;
-	remainingTokenHeadroom: number;
-	maxTotalCostUsd: number;
-	remainingCostHeadroomUsd: number;
-	futureReservedRequests?: number;
-	stage?: "generation" | "revision" | "edit" | "diagnosis" | "final";
-	futureReservedTokens?: number;
-	futureReservedCostUsd?: number;
-}
-export interface ReservationSettlement {
-	committedTokens: number;
-	committedCostUsd: number;
-	releasedTokens: number;
-	releasedCostUsd: number;
-}
-
-export interface ProviderObservation {
-	runId: string;
-	requestSequence: number;
-	startedAt: number;
-	endedAt: number;
-	upstreamForwarded: boolean;
-	outcome: string;
-	usageSeen: boolean;
-	doneSeen: boolean;
-	inputTokens: number | null;
-	outputTokens: number | null;
-	actualMaxTokens?: number;
-	modelStopReason?: string;
-	modelRequestedTools?: boolean;
-	reasoningTokens?: number;
-	nonReasoningCompletionTokens?: number;
-	sawReasoning?: boolean;
-	sawVisibleText?: boolean;
-	visibleTextTokens?: number;
-	totalTokens: number | null;
-	conservativeCostUsd: number | null;
-	reservedTokenUpperBound: number | null;
-	reservedCostUpperBoundUsd: number | null;
-	responseIds: string[];
-	pricing?: { inputUsdPerMillion: number; outputUsdPerMillion: number };
-	reservationDiagnostics?: ReservationDiagnostics | null;
-	settlement?: ReservationSettlement;
-	budgetSnapshot?: {
-		requestsStarted: number;
-		actualTotalTokens: number;
-		committedTokenUpperBound: number;
-		committedCostUpperBoundUsd: number;
-	};
-}
-
+import type {ProviderObservation} from "../../src/shared/budget-observation.ts";
+export type {ProviderObservation,ReservationDiagnostics,ReservationSettlement} from "../../src/shared/budget-observation.ts";
 /** Metadata only. The Runner owns this destination outside the model-mounted workspace. */
 export class EvaluationTelemetry {
 	readonly runId: string;

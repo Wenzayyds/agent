@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, renameSync, lstatSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DelegationState } from "./protocol.ts";
 
@@ -8,7 +8,10 @@ import type { DelegationState } from "./protocol.ts";
 export function saveSuiteCheckpoint(dir: string, state: DelegationState) {
 	if (!state.preparation) return state;
 	const { preparation, route, report, ...small } = state;
-	const body = Buffer.from(JSON.stringify({ preparation, route, report }));
+	return { ...small, suiteCheckpoint: saveSuiteData(dir, { preparation, route, report }) };
+}
+export function saveSuiteData(dir: string, value: unknown) {
+	const body = Buffer.from(JSON.stringify(value));
 	if (body.length > 2 * 1024 * 1024) throw Error("MA4_CHECKPOINT_SIZE");
 	const hash = createHash("sha256").update(body).digest("hex");
 	const directory = join(dir, "artifacts");
@@ -22,7 +25,7 @@ export function saveSuiteCheckpoint(dir: string, state: DelegationState) {
 		writeFileSync(tmp, body, { flag: "wx", mode: 0o600, flush: true });
 		renameSync(tmp, path);
 	}
-	return { ...small, suiteCheckpoint: hash };
+	return hash;
 }
 
 export function loadSuiteCheckpoint(
@@ -30,17 +33,24 @@ export function loadSuiteCheckpoint(
 	state: DelegationState & { suiteCheckpoint?: string },
 ): DelegationState {
 	const { suiteCheckpoint, ...small } = state;
-	if (suiteCheckpoint === undefined) return state;
+	if (suiteCheckpoint === undefined) {
+		if (state.preparation && state.preparation.format !== 2) throw Error("MA4_REPREPARE_REQUIRED");
+		return state;
+	}
+	const { preparation, route, report } = loadSuiteData(dir, suiteCheckpoint) as Pick<
+		DelegationState,
+		"preparation" | "route" | "report"
+	>;
+	if (!preparation || preparation.format !== 2) throw Error("MA4_REPREPARE_REQUIRED");
+	return { ...small, preparation, route, report };
+}
+
+export function loadSuiteData(dir: string, suiteCheckpoint: string): unknown {
 	if (!/^[a-f0-9]{64}$/u.test(suiteCheckpoint)) throw Error("MA4_CHECKPOINT_INVALID");
 	const file = join(dir, "artifacts", suiteCheckpoint + ".json");
 	const stat = lstatSync(file);
 	if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw Error("MA4_CHECKPOINT_INVALID");
 	const bytes = readFileSync(file);
 	if (createHash("sha256").update(bytes).digest("hex") !== suiteCheckpoint) throw Error("MA4_CHECKPOINT_CHANGED");
-	const { preparation, route, report } = JSON.parse(bytes.toString("utf8")) as Pick<
-		DelegationState,
-		"preparation" | "route" | "report"
-	>;
-	if (!preparation) throw Error("MA4_CHECKPOINT_INVALID");
-	return { ...small, preparation, route, report };
+	return JSON.parse(bytes.toString("utf8"));
 }

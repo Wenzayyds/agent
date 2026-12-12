@@ -13,6 +13,7 @@ describe("Batch G CI authorization boundaries", () => {
 		expect(offline).not.toContain("PI_EVAL_API_KEY");
 		expect(offline).not.toContain("--execute");
 		expect(offline).toContain("tests/e2e/sandbox-agent-session.test.ts");
+		expect(offline).toMatch(/npm exec vitest .*tests\/e2e\/task-product-flow\.test\.ts .*--outputFile=\.ci-v4-vitest\.json/u);
 		expect(offline).toContain("permissions:\n  contents: read");
 		expect(offline).toContain("packages/pi-enhanced/docs/version-freeze-results.json");
 		expect(offline).not.toContain("packages/pi-enhanced/docs/batch-n-results.json");

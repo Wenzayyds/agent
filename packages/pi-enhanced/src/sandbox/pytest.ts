@@ -1,4 +1,3 @@
-import { pytestAssertionCheck } from "./pytest-quality.ts";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +10,10 @@ import {
 	SANDBOX_CONTAINER_OWNER_LABEL,
 	type SandboxConfig,
 } from "./config.ts";
+import { generatedSourceCheck, pytestAssertionCheck } from "./pytest-quality.ts";
 import { allowedPath, readSnapshotFile } from "./snapshot-file.ts";
+
+export const MAX_PYTEST_RUNS = 3;
 
 /** Host-only configuration: exact files, never globs or model-supplied paths. */
 export interface PytestConfig {
@@ -71,6 +73,8 @@ function observedProgram(
 	candidateImport: PytestConfig["candidateImport"],
 	detailedComparison: boolean,
 	checkAssertions: boolean,
+	generated: readonly string[],
+	modules: readonly string[],
 ): string {
 	const prelude =
 		candidateImport === "pytest" ? pytestSourceProgram : candidateImport === "requests" ? requestsSourceProgram : "";
@@ -83,6 +87,15 @@ function observedProgram(
 targets = sys.argv[-${targetCount}:]
 import base64, hashlib, json
 ${checkAssertions ? pytestAssertionCheck : ""}
+${generated.length ? generatedSourceCheck : ""}
+generated = ${JSON.stringify(generated)}
+for path in generated:
+    try:
+        check_generated(path, ${JSON.stringify(modules)})
+    except (ValueError, SyntaxError, UnicodeError) as exc:
+        print("SOURCE_REJECTED", type(exc).__name__, getattr(exc, "lineno", 0), str(exc)[:100])
+        raise SystemExit(2)
+
 class Calls:
     complete = ${detailedComparison ? "True" : "False"}
     collected = []
@@ -165,7 +178,21 @@ class Calls:
                 if report.nodeid == target or report.nodeid.startswith((target + '::', target + '[')):
                     self.counts[i] += 1
 calls = Calls()
-code = pytest.main(${pytestArgs}, plugins=[calls])
+args = ${pytestArgs}
+if ${checkAssertions ? "True" : "False"}:
+    args = ["--noconftest", *args]
+    class Collection:
+        nodes = []
+        def pytest_collection_finish(self,session):
+            self.nodes = [i.nodeid for i in session.items]
+    collection = Collection()
+    status = pytest.main(["--collect-only", *args],plugins=[collection])
+    if status or not collection.nodes or len(collection.nodes)>128 or any(
+            not 1<=sum(n.startswith(p+"::") for n in collection.nodes)<=32 for p in generated):
+        raise SystemExit(2)
+code = pytest.main(args, plugins=[calls])
+if ${checkAssertions ? "True" : "False"} and calls.collected != collection.nodes:
+    calls.complete = False
 excerpt = ''.join(c if c.isprintable() else ' ' for c in calls.diagnostic)
 excerpt = excerpt.encode('utf-8', 'replace')[:1024].decode('utf-8', 'ignore')
 assertion_only = int(calls.failed_reports > 0 and calls.assertions == calls.failed_reports)
@@ -232,12 +259,23 @@ export function isPytestConfig(input: unknown, allowCandidateImport = false): in
 }
 
 export function isPytestSupportFile(path: string, targets: readonly string[]): boolean {
-	return targets.some(target => pytestTargetFile(target) === path) || !path.endsWith(".py") ||
-		/(?:^|\/)(?:tests?|testing|fixtures?)(?:\/|$)|(?:^|\/)(?:conftest|test_.*|.*_test)\.py$/iu.test(path);
+	return (
+		targets.some((target) => pytestTargetFile(target) === path) ||
+		!path.endsWith(".py") ||
+		/(?:^|\/)(?:tests?|testing|fixtures?)(?:\/|$)|(?:^|\/)(?:conftest|test_.*|.*_test)\.py$/iu.test(path)
+	);
 }
 
 export interface PytestEvidence {
-	comparison?: { assertionsChecked?: true; assertionNodes?: readonly string[]; complete: boolean; scope: string; tests: readonly string[]; failures: Readonly<Record<string,string>> };
+	comparison?: {
+		checkedSources?: readonly string[];
+		assertionsChecked?: true;
+		assertionNodes?: readonly string[];
+		complete: boolean;
+		scope: string;
+		tests: readonly string[];
+		failures: Readonly<Record<string, string>>;
+	};
 	remainingRuns?: number;
 	remainingMs?: number;
 	verificationMs?: number;
@@ -249,7 +287,20 @@ export interface PytestEvidence {
 }
 
 /** One instance per session; limits are consumed even when a call fails. */
-export function createPytestExecutor(config: SandboxConfig, input: PytestConfig, namespacePackages = false, detailedComparison = false, checkAssertions = false) {
+export function createPytestExecutor(
+	config: SandboxConfig,
+	input: PytestConfig,
+	namespacePackages = false,
+	detailedComparison = false,
+	checkAssertions = false,
+	generatedPaths: readonly string[] = [],
+) {
+	const generated = [...generatedPaths];
+	if (
+		generated.length &&
+		(!checkAssertions || !detailedComparison || generated.some((path) => !input.tests.includes(path)))
+	)
+		throw Error("PYTEST_SOURCE_POLICY_DENIED");
 	if (!config.enabled || !config.trusted || !isPytestConfig(input, namespacePackages))
 		throw new Error("PYTEST_CONFIG_DENIED");
 	const policy = structuredClone(input);
@@ -272,7 +323,8 @@ export function createPytestExecutor(config: SandboxConfig, input: PytestConfig,
 			output: "",
 			truncated: false,
 		};
-		if (busy || calls >= 3 || elapsed >= 90_000) return { ...result, output: "Test execution limit reached." };
+		if (busy || calls >= MAX_PYTEST_RUNS || elapsed >= 90_000)
+			return { ...result, output: "Test execution limit reached." };
 		if (
 			!Array.isArray(targets) ||
 			targets.length < 1 ||
@@ -368,7 +420,19 @@ export function createPytestExecutor(config: SandboxConfig, input: PytestConfig,
 				"-I",
 				"-B",
 				"-c",
-				observedProgram(marker, result.targets.length, policy.candidateImport, detailedComparison, checkAssertions),
+				observedProgram(
+					marker,
+					result.targets.length,
+					policy.candidateImport,
+					detailedComparison,
+					checkAssertions,
+					generated,
+					generated.length
+						? policy.files
+								.filter((p) => p.endsWith(".py") && !isPytestSupportFile(p, policy.tests))
+								.map((p) => p.slice(0, -3).replaceAll("/", "."))
+						: [],
+				),
 				"--rootdir=/workspace",
 				...(policy.candidateImport === "pytest"
 					? ["-p", "pytester"]
@@ -452,20 +516,44 @@ export function createPytestExecutor(config: SandboxConfig, input: PytestConfig,
 				if (report[2]) result.diagnostic = Buffer.from(report[2], "base64").toString("utf8");
 				if (report[3]) {
 					const rows: unknown = JSON.parse(Buffer.from(report[3], "base64").toString("utf8"));
-					if (Array.isArray(rows) && rows.length <= 128 && rows.every(row =>
-						Array.isArray(row) && row.length === (checkAssertions ? 3 : 2) && (!checkAssertions || typeof row[2] === "boolean") && typeof row[0] === "string" &&
-						(row[1] === null || typeof row[1] === "string" && /^(?:[0-9a-f]{64})?$/u.test(row[1]))
-					)) {
-						const tests = rows.map(row => row[0] as string).sort();
-						const failedRows = rows.filter(row => row[1] !== null);
+					if (
+						Array.isArray(rows) &&
+						rows.length <= 128 &&
+						rows.every(
+							(row) =>
+								Array.isArray(row) &&
+								row.length === (checkAssertions ? 3 : 2) &&
+								(!checkAssertions || typeof row[2] === "boolean") &&
+								typeof row[0] === "string" &&
+								(row[1] === null || (typeof row[1] === "string" && /^(?:[0-9a-f]{64})?$/u.test(row[1]))),
+						)
+					) {
+						const tests = rows.map((row) => row[0] as string).sort();
+						const failedRows = rows.filter((row) => row[1] !== null);
 						const support = [...files].filter(([path]) => isPytestSupportFile(path, policy.tests)).sort();
-						const scope = createHash("sha256").update(JSON.stringify([
-							policy.image, namespacePackages, policy.candidateImport, timeoutMs, result.targets, support, ...(checkAssertions ? ["assertions-v1"] : []),
-						])).digest("hex");
+						const scope = createHash("sha256")
+							.update(
+								JSON.stringify([
+									policy.image,
+									namespacePackages,
+									policy.candidateImport,
+									timeoutMs,
+									result.targets,
+									support,
+									...(checkAssertions ? ["assertions-v2", generated] : []),
+								]),
+							)
+							.digest("hex");
 						comparison = {
 							complete: new Set(tests).size === tests.length && failedRows.length === failures,
-							...(checkAssertions && {assertionsChecked: true as const, assertionNodes: failedRows.filter(row=>row[1] && row[2]).map(row=>row[0] as string)}),
-							scope, tests, failures: Object.fromEntries(failedRows.map(row=>[row[0],row[1]])),
+							...(checkAssertions && {
+								checkedSources: generated,
+								assertionsChecked: true as const,
+								assertionNodes: failedRows.filter((row) => row[1] && row[2]).map((row) => row[0] as string),
+							}),
+							scope,
+							tests,
+							failures: Object.fromEntries(failedRows.map((row) => [row[0], row[1]])),
 						};
 					}
 				}
@@ -518,14 +606,14 @@ export function createPytestExecutor(config: SandboxConfig, input: PytestConfig,
 			observe?.(
 				{
 					comparison: result.status === "failed" || result.status === "passed" ? comparison : undefined,
-					remainingRuns: 3 - calls,
+					remainingRuns: MAX_PYTEST_RUNS - calls,
 					remainingMs: Math.max(0, Math.floor(90_000 - elapsed)),
 					verificationMs: timeoutMs,
 					passesByTarget,
 					status: result.status,
 					targets: result.targets,
 					files,
-					canRunAgain: calls < 3 && elapsed < 90_000,
+					canRunAgain: calls < MAX_PYTEST_RUNS && elapsed < 90_000,
 				},
 				result,
 			);

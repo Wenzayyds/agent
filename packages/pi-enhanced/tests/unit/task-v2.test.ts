@@ -145,6 +145,9 @@ it("persists the replan ceiling and denies other sessions or branches", () => {
 		expect(progressLedger(service, snapshot).state).toBe("observing");
 		const request = (round: number) => ({
 			action: "replan" as const,
+			planRevision: snapshot.task.planRevision,
+			blockedStepId: snapshot.steps.find((s) => s.status === "running")!.stepId,
+			reason: "Repeated read",
 			taskId,
 			revision: snapshot.task.revision,
 			steps: steps.map((step) => ({ ...step, id: `next${round}` })),
@@ -216,6 +219,87 @@ it("requires an explicit host config for V2 writes and keeps the legacy toggle",
 		config(join(root, ".pi"), { mode: "off" });
 		expect(load().config).toMatchObject({ mode: "off", enabled: false, hostV2Writes: false });
 	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("releases analysis dependencies without manufacturing a pass, and blocks unprepared Python work", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-progress-"));
+	const scope = createTaskStorageScope(createProjectScope({ cwd: root, agentDir: root }), root);
+	const service = new TaskService(new TaskProvider(scope), 12);
+	const owner = { session: "s", branch: ["a"], reply: "1" };
+	try {
+		const plan = updateModelPlan(service, owner, {
+			action: "create",
+			goal: "Inspect and fix",
+			steps: [
+				{ id: "read", title: "Read", expectedOutcome: "Explain", verification: "none" },
+				{ id: "code", title: "Implement", expectedOutcome: "Fix", verification: "pytest", dependsOn: ["read"] },
+			],
+		});
+		const done = updateModelPlan(
+			service,
+			{ ...owner, reply: "2" },
+			{
+				action: "advance",
+				taskId: plan.task.taskId,
+				revision: plan.task.revision,
+				stepId: plan.steps[0]!.stepId,
+				status: "completed",
+			},
+		);
+		expect(done.steps.map((s) => [s.status, s.verificationStatus])).toEqual([
+			["completed", "not_required"],
+			["running", "unverified"],
+		]);
+		expect(done.evidence.map((e) => e.confidenceClass)).toEqual(["model_claim"]);
+		expect(() =>
+			updateModelPlan(
+				service,
+				{ ...owner, reply: "3" },
+				{
+					action: "advance",
+					taskId: done.task.taskId,
+					revision: done.task.revision,
+					stepId: done.steps[1]!.stepId,
+					status: "completed",
+				},
+			),
+		).toThrow(/PREPARE/);
+	} finally {
+		service.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("rejects an unaffordable product plan before consuming any test runs", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-plan-cap-"));
+	const service = new TaskService(
+		new TaskProvider(createTaskStorageScope(createProjectScope({ cwd: root, agentDir: root }), root)),
+		20,
+	);
+	try {
+		const initial = service.create("Repair", [{ title: "Initial", expectedOutcome: "Initial" }], "current", null);
+		expect(() =>
+			updateModelPlan(
+				service,
+				{ session: "current", branch: [], reply: "create", productTaskId: initial.task.taskId },
+				{
+					action: "create",
+					goal: "Repair",
+					steps: ["a", "b", "c"].map((id) => ({
+						id,
+						title: id,
+						expectedOutcome: id,
+						verification: "pytest" as const,
+					})),
+				},
+			),
+		).toThrow("TASK_V2_TEST_BUDGET");
+		expect(service.get(initial.task.taskId)?.task.status).toBe("draft");
+		expect(service.provider.modelPlanEvents(initial.task.taskId)).toHaveLength(0);
+	} finally {
+		service.close();
 		rmSync(root, { recursive: true, force: true });
 	}
 });

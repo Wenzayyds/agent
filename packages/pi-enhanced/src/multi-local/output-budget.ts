@@ -1,4 +1,4 @@
-import type { BudgetGatewayModel, BudgetGatewayStatus, GatewayRequestBudgetPolicy } from "../../benchmarks/real-agent/budget-gateway.ts";
+import type { BudgetGatewayModel, BudgetGatewayStatus, GatewayRequestBudgetPolicy } from "../shared/budget-gateway.ts";
 import type { OutputStage, StageOutputTokens } from "../shared/task-budget.ts";
 
 // A lower configured ceiling is an explicit host choice. Otherwise keep a useful
@@ -15,10 +15,13 @@ export function stageOutputPolicy(
 ): GatewayRequestBudgetPolicy {
 	const ceiling = (s: OutputStage) => Math.min(targets[s], status.limits.maxOutputTokensPerRequest);
 	const minimum = (s: OutputStage) => Math.min(minimumOutput[s], ceiling(s));
-	const next: OutputStage[] = stage === "final" || !needsRepair ? [] : stage === "edit" ? ["final"] : ["edit", "final"];
+	const next: OutputStage[] =
+		stage === "final" || !needsRepair ? [] : stage === "edit" ? ["final"] : ["edit", "final"];
 	// Use a conservative framing + payload allowance before the first observation.
 	// Test and Code have separate sessions. Future turns receive a minimum allowance; their actual inputs are checked at dispatch.
-	const estimatedInput = legacyForecast ? Math.max(8192, status.requestOutcomes.at(-1)?.reservationDiagnostics.inputTokenUpperBound ?? 0) : 8192;
+	const estimatedInput = legacyForecast
+		? Math.max(8192, status.requestOutcomes.at(-1)?.reservationDiagnostics.inputTokenUpperBound ?? 0)
+		: 8192;
 	return {
 		stage,
 		maxOutputTokens: ceiling(stage),
@@ -31,8 +34,10 @@ type Outcome = BudgetGatewayStatus["requestOutcomes"][number];
 
 export function truncatedOutput(outcome: Outcome, stage: OutputStage): string {
 	if (outcome.modelRequestedTools) return "MA1_OUTPUT_TOOL_INCOMPLETE";
-	if ((outcome.outputTokens && outcome.reasoningTokens === outcome.outputTokens) ||
-		(outcome.reasoningTokens === undefined && outcome.sawReasoning && !outcome.sawVisibleText))
+	if (
+		(outcome.outputTokens && outcome.reasoningTokens === outcome.outputTokens) ||
+		(outcome.reasoningTokens === undefined && outcome.sawReasoning && !outcome.sawVisibleText)
+	)
 		return "MA1_OUTPUT_REASONING_EXHAUSTED";
 	if (stage === "generation" || stage === "revision") return "MA1_OUTPUT_TEST_TRUNCATED";
 	if (stage === "diagnosis") return "MA1_OUTPUT_JSON_INCOMPLETE";
@@ -49,7 +54,9 @@ export function incompleteJson(text: string): boolean {
 		return false;
 	} catch (error) {
 		if (!(error instanceof SyntaxError)) return false;
-		return /unexpected end|unterminated/i.test(error.message) ||
-			Number(/position (\d+)/.exec(error.message)?.[1]) === value.length;
+		return (
+			/unexpected end|unterminated/i.test(error.message) ||
+			Number(/position (\d+)/.exec(error.message)?.[1]) === value.length
+		);
 	}
 }

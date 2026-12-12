@@ -16,7 +16,8 @@ it.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))("resumes exac
  mkdirSync(workspace);mkdirSync(agentDir);
  writeFileSync(join(workspace,"calc.py"),"def advance(value):\n    return value\n");
  const rejected=JSON.stringify({kind:"draft",draft:{criteria:[],cases:[]},marker:"archived-only"});
- const fixed=JSON.stringify({kind:"draft",draft:{criteria:[{id:"zero",text:"advance(0) yields one"}],cases:[{id:"advance_zero",criterionId:"zero",module:"calc",call:"advance",args:[0],expected:1}]}});
+ const source="from calc import advance\n\ndef test_advance_zero():\n    assert advance(0) == 1\n";
+ const fixed=JSON.stringify({kind:"generated",source});
  const messages: string[]=[];
  const edit=(oldText:string,newText:string)=>toolCallSse("edit",{path:"calc.py",edits:[{oldText,newText}]},70+oldText.length,24);
  const stub=await startStubProvider((body,res)=>{
@@ -39,7 +40,8 @@ it.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))("resumes exac
   expect(messages[1]).not.toContain("archived-only");
   expect(messages[2]).toContain("archived-only");
   expect(messages[5]).toContain("criteriaVersion");
-  expect(messages[5]).toContain("advance(0) yields one");
+  expect(messages[5]).toContain(task.goal);
+  expect(resumed.state.preparation?.suite?.files.at(-1)?.content).toBe(source);
   expect(messages[5]).toContain("failed");
   expect(messages[5]).not.toContain("archived-only");
   expect(resumed.state.preparation?.suite?.frozen).toBe(true);

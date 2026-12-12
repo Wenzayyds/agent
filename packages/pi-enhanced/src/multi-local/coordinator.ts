@@ -1,43 +1,44 @@
-import { readSnapshotFile } from "../sandbox/snapshot-file.ts";
-import { testDraftHash } from "../context/test-stage.ts";
-import { incompleteJson, stageOutputPolicy, truncatedOutput } from "./output-budget.ts";
-import { saveSuiteCheckpoint, loadSuiteCheckpoint } from "./suite-checkpoint.ts";
-import { planSuite, prepareSuite } from "./suite-preparation.ts";
-import { verifyFrozenSuite } from "./frozen-suite.ts";
-import { assessPytest } from "../ccr/repair-progress.ts";
-import { assessRepairBudget } from "../ccr/repair-budget.ts";
-import { isPytestSupportFile } from "../sandbox/pytest.ts";
-import type { BudgetGatewayModel } from "../../benchmarks/real-agent/budget-gateway.ts";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
-import {
-	type GatewayRequestBudgetPolicy,
-	type GatewayDispatchCheck,
-	type BudgetGatewayPricing,
-	type BudgetGatewayStatus,
-	type RunningBudgetGateway,
-	startBudgetGateway,
-} from "../../benchmarks/real-agent/budget-gateway.ts";
-import { storedBudget } from "../../benchmarks/real-agent/budget-persistence.ts";
-import { removeRunContainers } from "../../benchmarks/real-agent/runner-cleanup.ts";
+import { assessRepairBudget } from "../ccr/repair-budget.ts";
+import { assessPytest } from "../ccr/repair-progress.ts";
+import { testDraftHash } from "../context/test-stage.ts";
 import { createProjectScope } from "../memory/project-scope.ts";
 import { type A2AConnection, remoteSuiteArtifact, testIntent, validateConnection } from "../multi-a2a/contract.ts";
+import { removeRunContainers } from "../sandbox/cleanup.ts";
 import { assertSandboxWorkspaceIdentity, type SandboxConfig } from "../sandbox/config.ts";
-import { isMultiAgentPytestPolicy } from "./test-source.ts";
-import { type PytestConfig, pytestFileVersions } from "../sandbox/pytest.ts";
+import { isPytestSupportFile, type PytestConfig, pytestFileVersions } from "../sandbox/pytest.ts";
+import { readSnapshotFile } from "../sandbox/snapshot-file.ts";
 import { createTaskPytestEvidence } from "../sandbox/task-evidence.ts";
+import type { BudgetGatewayModel } from "../shared/budget-gateway.ts";
+import {
+	type BudgetGatewayPricing,
+	type BudgetGatewayStatus,
+	type GatewayDispatchCheck,
+	type GatewayRequestBudgetPolicy,
+	type RunningBudgetGateway,
+	startBudgetGateway,
+} from "../shared/budget-gateway.ts";
+import { storedBudget } from "../shared/budget-persistence.ts";
 import { loadTaskBudget } from "../shared/config.ts";
-import { LEGACY_TASK_TOKEN_TIERS, MULTI_AGENT_REQUEST_LIMITS, multiAgentTokenLimit, TASK_TOKEN_TIERS } from "../shared/task-budget.ts";
+import {
+	LEGACY_TASK_TOKEN_TIERS,
+	MULTI_AGENT_REQUEST_LIMITS,
+	multiAgentTokenLimit,
+	TASK_TOKEN_TIERS,
+} from "../shared/task-budget.ts";
 import type { ScopedTaskSummary, TaskAttempt, TaskSnapshot } from "../task-manager/contracts.ts";
 import { createTaskStorageScope, TaskProvider } from "../task-manager/provider.ts";
 import { TaskService } from "../task-manager/service.ts";
+import { verifyFrozenSuite } from "./frozen-suite.ts";
 import {
 	type RoleModelOverrides,
 	type RoleModelSelection,
 	restoreRoleModels,
 	selectRoleModels,
 } from "./model-config.ts";
+import { incompleteJson, stageOutputPolicy, truncatedOutput } from "./output-budget.ts";
 import {
 	type AgentRole,
 	assertFailedFeedback,
@@ -48,9 +49,19 @@ import {
 	parseDiagnosis,
 	type TestReport,
 } from "./protocol.ts";
-import { allowedRoleTools,
-	FINISH_REPAIR, closeRole, createRoleIdentity, openRole, roleCanPageKnowledge, type RoleDispatchObservation } from "./roles.ts";
+import {
+	allowedRoleTools,
+	closeRole,
+	createRoleIdentity,
+	FINISH_REPAIR,
+	openRole,
+	type RoleDispatchObservation,
+	roleCanPageKnowledge,
+} from "./roles.ts";
+import { loadSuiteCheckpoint, saveSuiteCheckpoint } from "./suite-checkpoint.ts";
+import { planSuite, prepareSuite } from "./suite-preparation.ts";
 import { createTestExecution, pytestPassed, samePytestSnapshot } from "./test-execution.ts";
+import { isMultiAgentPytestPolicy } from "./test-source.ts";
 
 const source = "ma1-coordinator";
 const repair = "repair";
@@ -83,7 +94,7 @@ export interface MultiLocalOptions {
 	minimumRepairReserve?: true;
 	testContext?: true;
 	generationRequests?: number;
-	testDraftQuality?: boolean;
+
 	baselineRuns?: number;
 	upgrade?: { model: BudgetGatewayModel; confirm: (reason: string) => Promise<boolean> };
 	signal?: AbortSignal;
@@ -145,12 +156,7 @@ class Coordinator {
 		this.hostPolicy = options.pytest;
 		if (options.remoteTest) validateConnection(options.remoteTest);
 		const { agentDir, sandbox, pytest } = options;
-		if (
-			!sandbox.enabled ||
-			!sandbox.trusted ||
-			!isMultiAgentPytestPolicy(pytest) ||
-			pytest.candidateImport
-		)
+		if (!sandbox.enabled || !sandbox.trusted || !isMultiAgentPytestPolicy(pytest) || pytest.candidateImport)
 			throw new Error("MA1_SANDBOX_POLICY_DENIED");
 		assertSandboxWorkspaceIdentity(sandbox);
 		const fromWorkspace = relative(sandbox.workspace, resolve(agentDir));
@@ -169,9 +175,9 @@ class Coordinator {
 					sandbox.workspace,
 					this.options.pytest,
 					request,
-					this.options.generationRequests ?? (this.options.frozenTokenBudget ? 4 : MULTI_AGENT_REQUEST_LIMITS.generation),
+					this.options.generationRequests ??
+						(this.options.frozenTokenBudget ? 4 : MULTI_AGENT_REQUEST_LIMITS.generation),
 					this.options.baselineRuns,
-					this.options.testDraftQuality,
 				)
 			: undefined;
 
@@ -205,7 +211,9 @@ class Coordinator {
 				!["deepseek-v4-pro", "DeepSeek/deepseek-v4-pro"].includes(this.options.upgrade.model.modelId))
 		)
 			throw Error("MA5_CCR_MODEL_INVALID");
-		const maxDiagnosisRequests = request.maxDiagnosisRequests ?? Math.min(this.options.frozenTokenBudget ? 3 : MULTI_AGENT_REQUEST_LIMITS.diagnosis, budget.maxRequests);
+		const maxDiagnosisRequests =
+			request.maxDiagnosisRequests ??
+			Math.min(this.options.frozenTokenBudget ? 3 : MULTI_AGENT_REQUEST_LIMITS.diagnosis, budget.maxRequests);
 		if (
 			!Number.isInteger(maxDiagnosisRequests) ||
 			maxDiagnosisRequests < 1 ||
@@ -245,15 +253,23 @@ class Coordinator {
 			this.save(
 				{
 					schemaVersion: 1,
-					...(prep && !this.options.remoteTest && this.options.testContext && {testContext:true as const}),
+					...(prep && !this.options.remoteTest && this.options.testContext && { testContext: true as const }),
 					phase: prep ? "prepare" : "edit",
 					preparation: prep,
 					deadline: Date.now() + budget.timeoutMs,
 					budget: {
 						...budget,
-						maxTotalTokens: this.options.frozenTokenBudget ? TASK_TOKEN_TIERS[budget.tier] :
-							multiAgentTokenLimit(budget.tier, this.options.legacyMultiAgentBudget || (budget.tier === "standard" && this.options.candidateStandard90k)),
-						...(budget.tier === "standard" && (this.options.candidateStandard90k || this.options.minimumRepairReserve) && { minimumRepairReserve: true as const }),
+						maxTotalTokens: this.options.frozenTokenBudget
+							? TASK_TOKEN_TIERS[budget.tier]
+							: multiAgentTokenLimit(
+									budget.tier,
+									this.options.legacyMultiAgentBudget ||
+										(budget.tier === "standard" && this.options.candidateStandard90k),
+								),
+						...(budget.tier === "standard" &&
+							(this.options.candidateStandard90k || this.options.minimumRepairReserve) && {
+								minimumRepairReserve: true as const,
+							}),
 					},
 					roleModels: this.roleModels,
 					retrieval: this.retrieval(),
@@ -381,7 +397,10 @@ class Coordinator {
 		try {
 			this.gateway = await startBudgetGateway({
 				runId: this.taskId,
-				multiAgentTokenBudget: settings.maxTotalTokens === multiAgentTokenLimit(settings.tier,true) ? "legacy" : settings.maxTotalTokens === multiAgentTokenLimit(settings.tier),
+				multiAgentTokenBudget:
+					settings.maxTotalTokens === multiAgentTokenLimit(settings.tier, true)
+						? "legacy"
+						: settings.maxTotalTokens === multiAgentTokenLimit(settings.tier),
 				upstreamBaseUrl: this.roleModels.upstreamBaseUrl,
 				upstreamApiKey: provider.apiKey,
 				allowedModel: code.modelId,
@@ -627,7 +646,9 @@ class Coordinator {
 			operation,
 		);
 		this.assertActive();
-		const revision = this.hostVerification("code") ? this.verifiedRepairRevision(operation) : this.currentVersion().patchHash;
+		const revision = this.hostVerification("code")
+			? this.verifiedRepairRevision(operation)
+			: this.currentVersion().patchHash;
 		if (revision === operation.workspaceRevision && !result) throw new Error("MA1_CODE_RESPONSE_MISSING");
 		if (
 			revision === operation.workspaceRevision ||
@@ -770,7 +791,10 @@ class Coordinator {
 			this.options.a2aFetch,
 		);
 		this.assertActive();
-		if (prep?.suite && (!result.suiteArtifact || digest(result.suiteArtifact) !== digest(remoteSuiteArtifact(prep.suite))))
+		if (
+			prep?.suite &&
+			(!result.suiteArtifact || digest(result.suiteArtifact) !== digest(remoteSuiteArtifact(prep.suite)))
+		)
 			throw Error("MA6_SUITE_ARTIFACT_INVALID");
 		record({
 			...result.report,
@@ -796,7 +820,13 @@ class Coordinator {
 			if (90000 - (preparation.spentMs ?? 0) < verificationMs) throw Error("MA4_PYTEST_TIME_LIMIT");
 			const model = this.state.route?.modelId ? this.options.upgrade?.model : this.roleModels.code;
 			if (!model) throw Error("MA5_MODEL_CONFIG_CHANGED");
-			const budget = assessRepairBudget(this.gateway!.status(), this.state.deadline, model.pricing, verificationMs, "beforeEdit");
+			const budget = assessRepairBudget(
+				this.gateway!.status(),
+				this.state.deadline,
+				model.pricing,
+				verificationMs,
+				"beforeEdit",
+			);
 			if (!budget.allowed) throw Error("MA5_" + budget.reason.toUpperCase());
 		}
 		if (!this.state.diagnosis) {
@@ -807,7 +837,12 @@ class Coordinator {
 							JSON.stringify({
 								goal: this.task().task.goal,
 								evidence: this.modelFeedback(report),
-								...(this.state.testContext && this.state.preparation?.suite && {criteria:this.state.preparation.suite.criteria,criteriaVersion:this.state.preparation.suite.criteriaVersion,suiteId:this.state.preparation.suite.suiteId}),
+								...(this.state.testContext &&
+									this.state.preparation?.suite && {
+										criteria: this.state.preparation.suite.criteria,
+										criteriaVersion: this.state.preparation.suite.criteriaVersion,
+										suiteId: this.state.preparation.suite.suiteId,
+									}),
 								files: this.state.editFiles,
 								instruction:
 									'Return only JSON containing cause ("implementation", "test-environment", "unknown"), recommendation ("inspect-implementation", "review-contract", "check-fixture"), and file (approved path or null).',
@@ -830,15 +865,20 @@ class Coordinator {
 	}
 
 	private checkFeedback(report: TestReport) {
-		const attempt = this.provider.getAttempts(this.taskId).find(item => item.toolCallId === report.operationId);
+		const attempt = this.provider.getAttempts(this.taskId).find((item) => item.toolCallId === report.operationId);
 		assertFailedFeedback(report, this.currentVersion(), this.state.target, attempt);
 	}
 
 	private modelFeedback(report: TestReport) {
 		return {
-			receipt: report.receipt, approvedTarget: report.approvedTarget, executedTarget: report.executedTarget,
-			operationId: report.operationId, workspaceRevision: report.workspaceRevision, failureKind: report.failureKind,
-			...(!this.options.remoteTest && report.diagnostic && { diagnostic: report.diagnostic, diagnosticIsUntrusted: true }),
+			receipt: report.receipt,
+			approvedTarget: report.approvedTarget,
+			executedTarget: report.executedTarget,
+			operationId: report.operationId,
+			workspaceRevision: report.workspaceRevision,
+			failureKind: report.failureKind,
+			...(!this.options.remoteTest &&
+				report.diagnostic && { diagnostic: report.diagnostic, diagnosticIsUntrusted: true }),
 		};
 	}
 
@@ -935,13 +975,22 @@ class Coordinator {
 
 	private verifiedRepairRevision(operation: DelegatedTask): string {
 		const revision = this.currentVersion().patchHash;
-		const attempts = this.provider.getAttempts(this.taskId).filter((attempt) =>
-			attempt.parentToolCallId === operation.operationId && attempt.toolName === "edit");
-		if (attempts.some((attempt) => attempt.sessionId !== operation.agent.sessionId ||
-			attempt.stepId !== operation.subtaskId || !["succeeded", "failed"].includes(attempt.state) ||
-			attempt.endedAt === undefined || !attempt.resultDigest))
+		const attempts = this.provider
+			.getAttempts(this.taskId)
+			.filter((attempt) => attempt.parentToolCallId === operation.operationId && attempt.toolName === "edit");
+		if (
+			attempts.some(
+				(attempt) =>
+					attempt.sessionId !== operation.agent.sessionId ||
+					attempt.stepId !== operation.subtaskId ||
+					!["succeeded", "failed"].includes(attempt.state) ||
+					attempt.endedAt === undefined ||
+					!attempt.resultDigest,
+			)
+		)
 			throw Error("MA51_EDIT_UNCERTAIN");
-		const lastWrite = attempts.filter((attempt) => attempt.state === "succeeded")
+		const lastWrite = attempts
+			.filter((attempt) => attempt.state === "succeeded")
 			.sort((a, b) => b.endedAt! - a.endedAt! || b.startedAt - a.startedAt)[0];
 		if (!lastWrite || revision === operation.workspaceRevision) throw Error("MA1_PATCH_MISSING");
 		if (revision !== lastWrite.resultDigest) throw Error("MA51_EDIT_STALE");
@@ -957,8 +1006,14 @@ class Coordinator {
 		const hostVerification = this.hostVerification(role);
 		let expectedWriteRevision = operation.workspaceRevision;
 		const targets = this.state.budget.outputTokensByStage;
-		const stage = role === "code" ? "edit" : this.state.phase !== "prepare" ? "diagnosis" :
-			(this.state.preparation?.attempt ?? 1) > 1 ? "revision" : "generation";
+		const stage =
+			role === "code"
+				? "edit"
+				: this.state.phase !== "prepare"
+					? "diagnosis"
+					: (this.state.preparation?.attempt ?? 1) > 1
+						? "revision"
+						: "generation";
 		const lastTruncation = () => {
 			if (invalidToolArguments) return "MA1_OUTPUT_TOOL_INCOMPLETE";
 			const outcome = gateway.status().requestOutcomes.at(-1);
@@ -969,36 +1024,57 @@ class Coordinator {
 		const check = this.options.beforeUpstream;
 		const expectedAgent = { ...operation.agent };
 		const session = await openRole({
-			beforeUpstream: check && (observation => {
-				const result: unknown = check({
-					...observation,
-					taskId: this.taskId,
-					phase: this.state.phase,
-					stage: observation.policy?.stage ?? stage,
-					testContextEnabled: this.state.testContext === true,
-					budget: structuredClone(this.state.budget),
-				});
-				if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-					void Promise.resolve(result).catch(() => {});
-					throw Error("MA4_DISPATCH_CHECK_MUST_BE_SYNCHRONOUS");
-				}
-			}),
+			beforeUpstream:
+				check &&
+				((observation) => {
+					const result: unknown = check({
+						...observation,
+						taskId: this.taskId,
+						phase: this.state.phase,
+						stage: observation.policy?.stage ?? stage,
+						testContextEnabled: this.state.testContext === true,
+						budget: structuredClone(this.state.budget),
+					});
+					if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+						void Promise.resolve(result).catch(() => {});
+						throw Error("MA4_DISPATCH_CHECK_MUST_BE_SYNCHRONOUS");
+					}
+				}),
 			identity: operation.agent,
 			directory: this.sessionDirectory(),
 			agentDir: this.options.agentDir,
 			sandbox: this.sandbox(),
-			reads: [...this.options.pytest.files, ...(role==="test" && this.state.testContext && stage==="revision" && this.state.preparation?.revisionDraft ? [this.state.preparation.revisionDraft.path] : [])],
-			...(role==="test" && this.state.testContext && {testContext:{stage:stage as "generation"|"revision"|"diagnosis",prompt,
-				draftHash:stage==="revision" ? this.state.preparation?.revisionDraft?.replyHash : undefined},
-				checkTestSources:()=>{
-					if(this.state.phase==="prepare"){
-						if(digest([...pytestFileVersions(this.sandbox(),this.options.pytest)]) !== this.state.revision) throw Error("MA4_BASELINE_CHANGED");
-						const draft=this.state.preparation?.revisionDraft;
-						if(draft && testDraftHash(readSnapshotFile(this.options.sandbox.workspace,draft.path).toString("utf8"))!==draft.replyHash) throw Error("MA4_CONTEXT_DRAFT_CHANGED");
-					} else if (this.currentVersion().patchHash!==this.state.revision) throw Error("MA1_STALE_REPORT");
-				}}),
-			...(this.state.phase === "prepare" && { testPhase: "generate" as const,
-				jsonMode: this.roleModels.test.modelId === "deepseek-flash" && (new URL(this.roleModels.upstreamBaseUrl).origin === "https://api.deepseek.com" || ["127.0.0.1","localhost","[::1]"].includes(new URL(this.roleModels.upstreamBaseUrl).hostname)) }),
+			reads: [
+				...this.options.pytest.files,
+				...(role === "test" &&
+				this.state.testContext &&
+				stage === "revision" &&
+				this.state.preparation?.revisionDraft
+					? [this.state.preparation.revisionDraft.path]
+					: []),
+			],
+			...(role === "test" &&
+				this.state.testContext && {
+					testContext: {
+						stage: stage as "generation" | "revision" | "diagnosis",
+						prompt,
+						draftHash: stage === "revision" ? this.state.preparation?.revisionDraft?.replyHash : undefined,
+					},
+					checkTestSources: () => {
+						if (this.state.phase === "prepare") {
+							if (digest([...pytestFileVersions(this.sandbox(), this.options.pytest)]) !== this.state.revision)
+								throw Error("MA4_BASELINE_CHANGED");
+							const draft = this.state.preparation?.revisionDraft;
+							if (
+								draft &&
+								testDraftHash(readSnapshotFile(this.options.sandbox.workspace, draft.path).toString("utf8")) !==
+									draft.replyHash
+							)
+								throw Error("MA4_CONTEXT_DRAFT_CHANGED");
+						} else if (this.currentVersion().patchHash !== this.state.revision) throw Error("MA1_STALE_REPORT");
+					},
+				}),
+			...(this.state.phase === "prepare" && { testPhase: "generate" as const }),
 			protectedPaths: this.state.preparation
 				? this.options.pytest.files.filter((p) => !this.state.editFiles.includes(p))
 				: undefined,
@@ -1016,31 +1092,53 @@ class Coordinator {
 						: undefined,
 			...(targets && {
 				permitPolicies: this.permitPolicies,
-				onInvalidToolArguments: () => { invalidToolArguments = true; },
-				outputPolicy: (postEdit: boolean) => stageOutputPolicy(
-					postEdit && role === "code" && !hostVerification ? "final" : stage, targets, gateway.status(),
-					this.state.route?.modelId && this.options.upgrade ? this.options.upgrade.model : this.roleModels.code,
-					stage === "edit" || stage === "diagnosis" || this.state.preparation?.intent !== "coverage",
-					!this.state.budget.minimumRepairReserve && this.state.budget.maxTotalTokens === multiAgentTokenLimit(this.state.budget.tier,true),
-				),
+				onInvalidToolArguments: () => {
+					invalidToolArguments = true;
+				},
+				outputPolicy: (postEdit: boolean) =>
+					stageOutputPolicy(
+						postEdit && role === "code" && !hostVerification ? "final" : stage,
+						targets,
+						gateway.status(),
+						this.state.route?.modelId && this.options.upgrade ? this.options.upgrade.model : this.roleModels.code,
+						stage === "edit" || stage === "diagnosis" || this.state.preparation?.intent !== "coverage",
+						!this.state.budget.minimumRepairReserve &&
+							this.state.budget.maxTotalTokens === multiAgentTokenLimit(this.state.budget.tier, true),
+					),
 			}),
-			...(hostVerification && { finishRepair: (id: string) => {
-				this.assertActive();
-				const after = gateway.status();
-				const outcome = after.requestOutcomes.at(-1);
-				if (invalidToolArguments || after.requestsRejected !== prior.requestsRejected ||
-					!outcome || outcome.requestSequence <= prior.requestAttempts || !outcome.doneSeen ||
-					!outcome.usageSeen || outcome.modelStopReason !== "tool_calls")
-					throw Error("MA51_HANDOFF_UNVERIFIED");
-				repairHandoff = { id, revision: this.verifiedRepairRevision(operation), sequence: outcome.requestSequence };
-			} }),
+			...(hostVerification && {
+				finishRepair: (id: string) => {
+					this.assertActive();
+					const after = gateway.status();
+					const outcome = after.requestOutcomes.at(-1);
+					if (
+						invalidToolArguments ||
+						after.requestsRejected !== prior.requestsRejected ||
+						!outcome ||
+						outcome.requestSequence <= prior.requestAttempts ||
+						!outcome.doneSeen ||
+						!outcome.usageSeen ||
+						outcome.modelStopReason !== "tool_calls"
+					)
+						throw Error("MA51_HANDOFF_UNVERIFIED");
+					repairHandoff = {
+						id,
+						revision: this.verifiedRepairRevision(operation),
+						sequence: outcome.requestSequence,
+					};
+				},
+			}),
 			permits: this.permits,
 			assertActive: () => {
 				this.assertActive();
 				const activeAgent = this.state.sessions[role];
-				if (this.gateway !== gateway || gateway.runId !== this.taskId ||
-					activeAgent.role !== expectedAgent.role || activeAgent.sessionId !== expectedAgent.sessionId ||
-					activeAgent.sessionFile !== expectedAgent.sessionFile) {
+				if (
+					this.gateway !== gateway ||
+					gateway.runId !== this.taskId ||
+					activeAgent.role !== expectedAgent.role ||
+					activeAgent.sessionId !== expectedAgent.sessionId ||
+					activeAgent.sessionFile !== expectedAgent.sessionFile
+				) {
 					throw Error("MA1_GATEWAY_ROLE_BINDING_CHANGED");
 				}
 			},
@@ -1120,8 +1218,11 @@ class Coordinator {
 			const last = session.messages.findLast((message) => message.role === "assistant");
 			const after = gateway.status();
 			const finalDispatch = after.requestOutcomes.at(-1);
-			if (finalDispatch && finalDispatch.requestSequence > prior.requestAttempts &&
-				finalDispatch.outcome === "GATEWAY_DISPATCH_AUTHORIZATION_CHANGED")
+			if (
+				finalDispatch &&
+				finalDispatch.requestSequence > prior.requestAttempts &&
+				finalDispatch.outcome === "GATEWAY_DISPATCH_AUTHORIZATION_CHANGED"
+			)
 				throw Error(finalDispatch.outcome);
 			if (after.requestsRejected > prior.requestsRejected) {
 				const denial = after.lastError ?? after.denials.at(-1)?.code;
@@ -1130,22 +1231,36 @@ class Coordinator {
 			if (this.deadline?.aborted) this.assertActive();
 			if (repairHandoff) {
 				const tail = session.messages.at(-1);
-				if (last?.stopReason !== "toolUse" || tail?.role !== "toolResult" || tail.toolName !== FINISH_REPAIR ||
-					tail.toolCallId !== repairHandoff.id || tail.isError ||
+				if (
+					last?.stopReason !== "toolUse" ||
+					tail?.role !== "toolResult" ||
+					tail.toolName !== FINISH_REPAIR ||
+					tail.toolCallId !== repairHandoff.id ||
+					tail.isError ||
 					after.requestOutcomes.at(-1)?.requestSequence !== repairHandoff.sequence ||
-					this.verifiedRepairRevision(operation) !== repairHandoff.revision)
+					this.verifiedRepairRevision(operation) !== repairHandoff.revision
+				)
 					throw Error("MA51_HANDOFF_UNVERIFIED");
 				return "";
 			}
 			if (!last || last.stopReason !== "stop") throw new Error("MA1_ROLE_RESPONSE_INCOMPLETE");
 			if (hostVerification) {
 				const outcome = after.requestOutcomes.at(-1);
-				if (!outcome || outcome.requestSequence <= prior.requestAttempts ||
-					outcome.modelStopReason !== "stop" || !outcome.doneSeen || !outcome.usageSeen ||
-					outcome.modelRequestedTools || last.content.some(block => block.type === "toolCall"))
+				if (
+					!outcome ||
+					outcome.requestSequence <= prior.requestAttempts ||
+					outcome.modelStopReason !== "stop" ||
+					!outcome.doneSeen ||
+					!outcome.usageSeen ||
+					outcome.modelRequestedTools ||
+					last.content.some((block) => block.type === "toolCall")
+				)
 					throw Error("MA51_STOP_UNVERIFIED");
 			}
-			const text = session.getLastAssistantText() ?? "";
+			const text = last.content
+				.filter((b) => b.type === "text")
+				.map((b) => b.text)
+				.join("");
 			if (targets && role === "test" && incompleteJson(text)) throw Error("MA1_OUTPUT_JSON_INCOMPLETE");
 			return text;
 		} finally {
@@ -1172,8 +1287,12 @@ class Coordinator {
 			agent: this.state.sessions[role],
 			workspaceRevision: this.state.revision,
 			scope: this.state.scope,
-			allowedTools: allowedRoleTools(role, this.options.sandbox, this.hostVerification(role),
-				roleCanPageKnowledge(role, this.options.sandbox, this.options.agentDir)),
+			allowedTools: allowedRoleTools(
+				role,
+				this.options.sandbox,
+				this.hostVerification(role),
+				roleCanPageKnowledge(role, this.options.sandbox, this.options.agentDir),
+			),
 			budgetAllocation: "parent",
 			deadline: this.state.deadline,
 		};
@@ -1391,11 +1510,13 @@ function publicReport({ output: _localOnly, ...report }: TestReport) {
 
 function errorCode(error: unknown): string {
 	if (error instanceof Error && error.message === "MA51_STOP_UNVERIFIED") return error.message;
-	if (error instanceof Error) {
-		const quality = /^MA4_QUALITY_(?:BASIS|CRITERION|CONTRACT|EXPECTED|DUPLICATE|CONTRADICTION)(?= )/u.exec(error.message);
-		if (quality) return quality[0];
-	}
-	if (error instanceof Error && /^MA4_(?:DRAFT_SCHEMA|DRAFT_FORMAT|EXISTING_COVERAGE_INVALID) \$[a-zA-Z0-9.\[\]]*(?:: [a-zA-Z0-9_ ]+)?$/u.test(error.message)) return error.message;
+	if (
+		error instanceof Error &&
+		/^MA4_(?:DRAFT_SCHEMA|DRAFT_FORMAT|EXISTING_COVERAGE_INVALID) \$[a-zA-Z0-9.[\]]*(?:: [a-zA-Z0-9_ ]+)?$/u.test(
+			error.message,
+		)
+	)
+		return error.message;
 	if (error instanceof Error && /^(?:MA[12456]|GATEWAY)_[A-Z0-9_]+$/u.test(error.message)) return error.message;
 	return "MA1_EXECUTION_FAILED";
 }

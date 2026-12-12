@@ -101,6 +101,13 @@ export function requireDockerEvidence(report: DockerTestReport): void {
 }
 
 export function requireV4DockerEvidence(report: DockerTestReport): void {
+	const product = report.testResults
+		.filter((suite) => suite.name.replaceAll("\\", "/").endsWith("/e2e/task-product-flow.test.ts"))
+		.flatMap((suite) => suite.assertionResults);
+	for (const mode of ["cli-replan", "cli-retry"]) {
+		if (!product.some((test) => test.fullName.includes(`product ${mode}:`) && test.status === "passed"))
+			throw new Error(`CI_DOCKER_PRODUCT_CASE_MISSING_OR_SKIPPED:${mode}`);
+	}
 	const cases = report.testResults
 		.filter((suite) => suite.name.replaceAll("\\", "/").endsWith("/e2e/multi-local.test.ts"))
 		.flatMap((suite) => suite.assertionResults);

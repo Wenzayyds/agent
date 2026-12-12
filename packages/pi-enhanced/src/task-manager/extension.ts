@@ -17,11 +17,19 @@ import { registerScopedTaskReaderBroker } from "./reader.ts";
 import { createCheckpoint, recoveryPreflight } from "./recovery.ts";
 import { branchLeaf, TaskRuntime } from "./runtime.ts";
 import { ownsModelPlan, progressLedger, registerTaskV2, TASK_V2_TOOL } from "./v2.ts";
+import { taskText, taskView } from "./view.ts";
 
 export interface TaskManagerExtensionOptions {
 	agentDir?: string;
 	initialBinding?: { taskId: string; stepId: string };
 	planReflection?: boolean;
+	product?: {
+		onProgress?: (message: string) => void;
+		taskId: string;
+		files: readonly string[];
+		guard: (snapshot: TaskSnapshot, addedChecks?: number) => void;
+		onReady: (runtime: TaskRuntime, ctx: ExtensionContext) => void;
+	};
 }
 export function createTaskManagerExtension(options: TaskManagerExtensionOptions = {}): (pi: ExtensionAPI) => void {
 	return (pi) => registerTaskManagerExtension(pi, options);
@@ -32,6 +40,8 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 	registerPytestAttempts(pi.events, (workspace, id) => runtime?.openPytestAttempt(workspace, id));
 	let generation = 0;
 	let interactionsRegistered = false;
+	let productRegistered = false;
+	let productRun: AbortController | undefined;
 	let unsubscribeReader: (() => void) | undefined;
 	let registerV2: () => void;
 	const start = async (ctx: ExtensionContext): Promise<void> => {
@@ -65,6 +75,130 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 			return;
 		}
 		runtime = next;
+		if (
+			!options.product &&
+			!productRegistered &&
+			next.state === "ready" &&
+			next.config.hostV2Writes &&
+			next.config.modelPlanTool
+		) {
+			productRegistered = true;
+			pi.registerCommand("enhanced-task-stop", {
+				description: "停止当前隔离开发任务",
+				handler: async () => {
+					productRun?.abort();
+				},
+			});
+			pi.registerCommand("enhanced-task-run", {
+				description: "在临时副本中开发 Python 功能或修复错误，原项目保持不变",
+				handler: async (args, commandCtx) =>
+					command(commandCtx, async () => {
+						if (
+							productRun ||
+							!commandCtx.isIdle() ||
+							!commandCtx.hasUI ||
+							!commandCtx.isProjectTrusted() ||
+							!runtime?.config.hostV2Writes ||
+							!runtime.config.modelPlanTool
+						)
+							throw Error("TASK_HOST_AUTHORIZATION_REQUIRED");
+						const owner = runtime;
+						const origin = {
+							projectId: owner.scope!.projectId,
+							session: commandCtx.sessionManager.getSessionId(),
+							anchor: branchLeaf(commandCtx),
+						};
+						const { parseProductRequest, runProductTask, productSettings } = await import("./product.ts");
+						const request = parseProductRequest(args);
+						const baseUrl = process.env.PI_ENHANCED_MA1_LOCAL_URL ?? "";
+						const image = process.env.PI_TEST_PYTEST_IMAGE ?? "";
+						const settings = productSettings(agentDir, commandCtx.cwd, baseUrl);
+						const sandboxImage = process.env.PI_ENHANCED_SANDBOX_IMAGE;
+						const current = () =>
+							commandCtx.isProjectTrusted() &&
+							runtime === owner &&
+							commandCtx.sessionManager.getSessionId() === origin.session &&
+							!!owner.config.hostV2Writes &&
+							owner.config.modelPlanTool &&
+							JSON.stringify(productSettings(agentDir, commandCtx.cwd, baseUrl)) === JSON.stringify(settings);
+						if (
+							!(await commandCtx.ui.confirm(
+								"批准本次隔离开发任务",
+								JSON.stringify(
+									{ project: commandCtx.cwd, ...request, ...settings, image, sandboxImage },
+									null,
+									2,
+								) + "\n允许将清单内文件发送至已配置的模型，并在临时副本编辑和运行 Docker pytest？",
+							))
+						)
+							return;
+						if (productRun || !current()) throw Error("TASK_AUTHORITY_CHANGED");
+						productRun = new AbortController();
+						try {
+							const result = await runProductTask({
+								...request,
+								cwd: commandCtx.cwd,
+								agentDir,
+								origin,
+								callerBranch: commandCtx.sessionManager.getBranch().map((e) => e.id),
+								trusted: commandCtx.isProjectTrusted(),
+								image,
+								sandboxImage,
+								provider: { baseUrl, apiKey: process.env.PI_ENHANCED_MA1_LOCAL_KEY ?? "" },
+								signal: productRun.signal,
+								authorize: current,
+								onProgress: (message) => {
+									try {
+										commandCtx.ui.notify(message, "info");
+									} catch {
+										/* UI disconnected */
+									}
+								},
+							});
+							const completed = result.task?.task.status === "completed";
+							commandCtx.ui.notify(
+								JSON.stringify(
+									{
+										taskId: result.taskId,
+										status: result.task?.task.status,
+										blocked: result.blocked,
+										workspace: result.workspace,
+										steps: result.task?.steps.map((s) => [taskText(s.title), s.status, s.verificationStatus]),
+										tests: result.suites.map((s) => ({
+											id: s.suiteId,
+											targets: s.policy.tests,
+											baseline: s.baseline.status,
+											passed: s.baseline.passed,
+											failed: s.baseline.failed,
+											preexisting: s.preexistingFailures.slice(0, 8).map((x) => taskText(x)),
+										})),
+										checks: result.task?.evidence
+											.filter((e) => e.pytest)
+											.map((e) => ({
+												step: e.stepId,
+												status: e.pytest?.status,
+												passed: e.pytest?.passed,
+												failed: e.pytest?.failed,
+											})),
+										costUsd: result.budget.actualCostUsd,
+										requests: result.budget.requestsStarted,
+										tokens: result.budget.actualTotalTokens,
+										changes: result.changes.map((c) => c.path),
+										summary: completed
+											? taskText(result.answer, 1500)
+											: "尚未通过最终验收，请检查任务状态及工作区。",
+									},
+									null,
+									2,
+								),
+								"info",
+							);
+						} finally {
+							productRun = undefined;
+						}
+					}),
+			});
+		}
 		if (options.initialBinding && next.state === "ready" && next.service) {
 			const { taskId, stepId } = options.initialBinding;
 			const snapshot = next.service.get(taskId);
@@ -76,7 +210,7 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 		}
 		if (next.state === "ready" && next.scope && next.reader) {
 			if (!interactionsRegistered) {
-				registerInteractions(pi, () => runtime);
+				registerInteractions(pi, () => runtime, agentDir);
 				interactionsRegistered = true;
 			}
 			registerTools(pi, () => runtime, true);
@@ -87,10 +221,12 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 			});
 		} else if (interactionsRegistered) registerTools(pi, () => runtime, false);
 		registerV2();
+		if (next.state === "ready") options.product?.onReady(next, ctx);
 	};
 
 	pi.on("session_start", async (_event, ctx) => start(ctx));
 	pi.on("session_shutdown", () => {
+		productRun?.abort();
 		generation += 1;
 		const current = runtime;
 		runtime = undefined;
@@ -119,11 +255,35 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 			try {
 				current.onToolEnd(event, ctx);
 			} catch {
-				// Recovery will reconcile a start without a committed end.
+				// A product edit with an unknown result must block further work immediately.
+				if (options.product && event.toolName === "edit")
+					current.service?.provider.markOpenAttemptsForReconciliation(Date.now(), options.product.taskId);
 			}
 		}
 	});
-	registerV2 = registerTaskV2(pi, () => runtime, options.planReflection);
+	registerV2 = registerTaskV2(pi, () => runtime, options.planReflection, options.product);
+	// After the normal tool lifecycle and automatic advancement, record a safe resume point.
+	const product = options.product;
+	if (product)
+		pi.on("turn_end", (event, ctx) => {
+			const service = runtime?.service,
+				binding = service?.activeBinding;
+			if (
+				!service ||
+				!binding ||
+				binding.taskId !== product.taskId ||
+				binding.sessionId !== ctx.sessionManager.getSessionId() ||
+				event.outcome !== "completed" ||
+				!event.toolResults.length ||
+				service.provider
+					.getAttempts(product.taskId)
+					.some((a) => a.state === "started" || a.state === "needs_reconciliation")
+			)
+				return;
+			const snapshot = service.get(product.taskId);
+			if (snapshot?.task.status === "running")
+				createCheckpoint(service.provider, snapshot, binding.sessionId, branchLeaf(ctx), product.files);
+		});
 	pi.on("agent_settled", (event, ctx) => {
 		const current = runtime;
 		const service = current?.service;
@@ -207,7 +367,23 @@ const COMMANDS = [
 	"enhanced-task-capacity",
 ] as const;
 
-function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void {
+function visible(getRuntime: RuntimeGetter, ctx: ExtensionContext, id: string) {
+	const runtime = getRuntime();
+	const service = ready(runtime);
+	if (!ctx.isProjectTrusted()) return false;
+	const session = ctx.sessionManager.getSessionId(),
+		branch = ctx.sessionManager.getBranch().map((e) => e.id);
+	if (!service.provider.get(id)) return false;
+	if (service.provider.modelPlanEvents(id).some((e) => e.type === "v2_create"))
+		return ownsModelPlan(service, id, session, branch);
+	return runtime?.config.mode !== "v2" || service.provider.hasVisibleBinding(id, session, branch);
+}
+function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter, agentDir: string): void {
+	function scoped(ctx: ExtensionContext, args: string) {
+		const id = args.trim().split(/\s+/u)[0]!;
+		if (!visible(getRuntime, ctx, id)) throw new TaskError("TASK_NOT_FOUND", "Task does not exist");
+		return ready(getRuntime());
+	}
 	for (const name of COMMANDS)
 		if (pi.getCommands().some((command) => command.name === name)) throw new Error(`Task command conflict: ${name}`);
 	pi.registerCommand("enhanced-task-create", {
@@ -217,25 +393,52 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 				const input = await taskInput(args, ctx);
 				if (!input) return;
 				const service = ready(getRuntime());
-				notify(ctx, service.create(input.goal, input.steps, ctx.sessionManager.getSessionId(), branchLeaf(ctx)));
+				const created = service.create(input.goal, input.steps, ctx.sessionManager.getSessionId(), branchLeaf(ctx));
+				notify(ctx, getRuntime()?.config.mode === "v2" ? taskView(service, created.task.taskId) : created);
 			}),
 	});
 	pi.registerCommand("enhanced-task-list", {
 		description: "List project tasks",
 		handler: async (_args, ctx) =>
-			command(ctx, async () => ctx.ui.notify(JSON.stringify(ready(getRuntime()).list(), null, 2), "info")),
+			command(ctx, async () => {
+				const tasks = ready(getRuntime())
+					.list()
+					.filter((t) => visible(getRuntime, ctx, t.taskId))
+					.map((t) => ({ ...t, goal: taskText(t.goal) }));
+				ctx.ui.notify(JSON.stringify(tasks), "info");
+			}),
 	});
 	pi.registerCommand("enhanced-task-inspect", {
 		description: "Inspect task plan, evidence, and checkpoint",
 		handler: async (args, ctx) =>
-			command(ctx, async () => notify(ctx, requireTask(ready(getRuntime()).get(single(args))))),
+			command(ctx, async () => {
+				const runtime = getRuntime(),
+					service = ready(runtime),
+					id = single(args);
+				if (visible(getRuntime, ctx, id)) {
+					if (runtime?.config.mode !== "v2") return notify(ctx, requireTask(service.get(id)));
+					return notify(ctx, taskView(service, id));
+				}
+				if (runtime?.scope && runtime.config.hostV2Writes && ctx.isProjectTrusted()) {
+					const { inspectProduct } = await import("./product.ts");
+					const view = inspectProduct(
+						agentDir,
+						id,
+						runtime.scope.projectId,
+						ctx.sessionManager.getSessionId(),
+						ctx.sessionManager.getBranch().map((e) => e.id),
+					);
+					if (view) return notify(ctx, view);
+				}
+				throw new TaskError("TASK_NOT_FOUND", "Task does not exist");
+			}),
 	});
 	pi.registerCommand("enhanced-task-plan", {
 		description: "Replace a draft plan using planRevision CAS and JSON input",
 		handler: async (args, ctx) =>
 			command(ctx, async () => {
 				const value = parseJson<{ taskId: string; expectedPlanRevision: number; steps: TaskStepInput[] }>(args);
-				notify(ctx, ready(getRuntime()).replacePlan(value.taskId, value.expectedPlanRevision, value.steps));
+				notify(ctx, scoped(ctx, value.taskId).replacePlan(value.taskId, value.expectedPlanRevision, value.steps));
 			}),
 	});
 	pi.registerCommand("enhanced-task-approve", {
@@ -244,7 +447,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 			command(ctx, async () => {
 				const [taskId, revision] = pair(args);
 				if (!ctx.hasUI || !(await ctx.ui.confirm("批准任务计划", `taskId=${taskId}\nrevision=${revision}`))) return;
-				notify(ctx, ready(getRuntime()).transitionTask(taskId, revision, "queued"));
+				notify(ctx, scoped(ctx, args).transitionTask(taskId, revision, "queued"));
 			}),
 	});
 	pi.registerCommand("enhanced-task-pause", {
@@ -253,7 +456,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 			command(ctx, async () => {
 				const [taskId, revision] = pair(args);
 				if (!ctx.hasUI || !(await ctx.ui.confirm("暂停任务", `taskId=${taskId}`))) return;
-				const service = ready(getRuntime());
+				const service = scoped(ctx, args);
 				const paused = service.transitionTask(taskId, revision, "paused");
 				createCheckpoint(
 					service.provider,
@@ -270,7 +473,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 		description: "Resume a paused or blocked plan; this never replays a tool",
 		handler: async (args, ctx) =>
 			command(ctx, async () => {
-				const service = ready(getRuntime());
+				const service = scoped(ctx, args);
 				const [taskId, revision] = pair(args);
 				const snapshot = requireTask(service.get(taskId));
 				const preflight = recoveryPreflight(
@@ -295,13 +498,13 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 	});
 	pi.registerCommand("enhanced-task-step", {
 		description: "Bind or transition one task step under state-machine rules",
-		handler: async (args, ctx) => command(ctx, async () => handleStep(args, ctx, ready(getRuntime()))),
+		handler: async (args, ctx) => command(ctx, async () => handleStep(args, ctx, scoped(ctx, args))),
 	});
 	pi.registerCommand("enhanced-task-checkpoint", {
 		description: "Persist a consistent task checkpoint",
 		handler: async (args, ctx) =>
 			command(ctx, async () => {
-				const service = ready(getRuntime());
+				const service = scoped(ctx, args);
 				const snapshot = requireTask(service.get(single(args)));
 				ctx.ui.notify(
 					JSON.stringify(
@@ -324,7 +527,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 		description: "Dry-run recovery preflight without replaying tools",
 		handler: async (args, ctx) =>
 			command(ctx, async () => {
-				const service = ready(getRuntime());
+				const service = scoped(ctx, args);
 				ctx.ui.notify(
 					JSON.stringify(
 						recoveryPreflight(
@@ -348,6 +551,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 				const service = ready(getRuntime());
 				const active = service
 					.list()
+					.filter((task) => visible(getRuntime, ctx, task.taskId))
 					.filter((task) => !["completed", "failed", "cancelled", "budget_exhausted"].includes(task.status));
 				notify(
 					ctx,
@@ -371,7 +575,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 				const [taskId, stepId, ...extra] = args.trim().split(/\s+/u);
 				if (!taskId || !stepId || extra.length)
 					throw new TaskError("TASK_VALIDATION_ERROR", "Usage: /enhanced-task-rebind <taskId> <stepId>");
-				const service = ready(getRuntime());
+				const service = scoped(ctx, args);
 				const snapshot = requireTask(service.get(taskId));
 				if (
 					["completed", "failed", "cancelled", "budget_exhausted"].includes(snapshot.task.status) ||
@@ -404,13 +608,13 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 	});
 	pi.registerCommand("enhanced-task-evidence", {
 		description: "Inspect evidence or add explicit user-attested evidence",
-		handler: async (args, ctx) => command(ctx, async () => handleEvidence(args, ctx, ready(getRuntime()))),
+		handler: async (args, ctx) => command(ctx, async () => handleEvidence(args, ctx, scoped(ctx, args))),
 	});
 	pi.registerCommand("enhanced-task-complete", {
 		description: "Complete a fully evidenced task after user confirmation",
 		handler: async (args, ctx) =>
 			command(ctx, async () => {
-				const service = ready(getRuntime());
+				const service = scoped(ctx, args);
 				const [taskId, revision] = pair(args);
 				if (!ctx.hasUI || !(await ctx.ui.confirm("完成任务", "确认所有验收证据均已人工检查。"))) return;
 				let snapshot = service.transitionTask(taskId, revision, "verifying");
@@ -422,7 +626,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 		description: "Cancel task records without deleting project files",
 		handler: async (args, ctx) =>
 			command(ctx, async () => {
-				const service = ready(getRuntime());
+				const service = scoped(ctx, args);
 				const [taskId, revision] = pair(args);
 				if (!ctx.hasUI || !(await ctx.ui.confirm("取消任务管理", "只取消任务记录，不删除项目文件。"))) return;
 				notify(ctx, service.transitionTask(taskId, revision, "cancelled"));
@@ -435,7 +639,7 @@ function registerInteractions(pi: ExtensionAPI, getRuntime: RuntimeGetter): void
 				const [taskId, action, ...extra] = args.trim().split(/\s+/u);
 				if (!taskId || extra.length > 0 || (action && action !== "save"))
 					throw new TaskError("TASK_VALIDATION_ERROR", "Usage: /enhanced-task-memory-propose <taskId> [save]");
-				const snapshot = requireTask(ready(getRuntime()).get(taskId));
+				const snapshot = requireTask(scoped(ctx, args).get(taskId));
 				if (snapshot.task.status !== "completed")
 					throw new TaskError("TASK_INVALID_TRANSITION", "Only completed tasks can propose experience Memory");
 				const proposal = memoryProposal(snapshot);
@@ -468,6 +672,7 @@ function registerTools(pi: ExtensionAPI, getRuntime: RuntimeGetter, available: b
 		execute: async (_id, input, _signal, _update, ctx) => {
 			const runtime = getRuntime();
 			const service = ready(runtime);
+			if (!visible(getRuntime, ctx, input.taskId)) throw new TaskError("TASK_NOT_FOUND", "Task does not exist");
 			const snapshot = requireTask(service.get(input.taskId));
 			const progress =
 				runtime?.config.mode === "v2" &&
@@ -624,6 +829,20 @@ async function handleEvidence(
 			"TASK_VALIDATION_ERROR",
 			"Usage: /enhanced-task-evidence <taskId> <stepId> <attest text|validate|reconcile ...>",
 		);
+	const rule = service.get(taskId)?.steps.find((s) => s.stepId === stepId)?.validation;
+	if (rule?.kind === "human") {
+		const reviewed = service.fileReviewDigest(taskId, stepId);
+		if (
+			!ctx.hasUI ||
+			!(await ctx.ui.confirm(
+				"人工审阅当前版本",
+				[rule.relativePath, rule.reason, reviewed, text.join(" ")].join("\n"),
+			))
+		)
+			return;
+		notify(ctx, service.attestFile(taskId, stepId, ctx.sessionManager.getSessionId(), text.join(" "), reviewed));
+		return;
+	}
 	if (!ctx.hasUI || !(await ctx.ui.confirm("添加人工验收证据", text.join(" ")))) return;
 	notify(
 		ctx,
@@ -664,14 +883,19 @@ function requireTask(value: TaskSnapshot | null): TaskSnapshot {
 	return value;
 }
 function notify(ctx: ExtensionCommandContext, value: unknown): void {
-	ctx.ui.notify(JSON.stringify(value, null, 2).slice(0, 24_000), "info");
+	const json = JSON.stringify(value, (_key, v) => (typeof v === "string" ? taskText(v, 1000) : v), 2);
+	const compact = json.length > 24000 ? JSON.stringify(JSON.parse(json)) : json;
+	ctx.ui.notify(
+		compact.length > 24000 ? JSON.stringify({ truncated: true, preview: compact.slice(0, 10500) }) : compact,
+		"info",
+	);
 }
 async function command(ctx: ExtensionCommandContext, operation: () => Promise<void>): Promise<void> {
 	try {
 		await operation();
 	} catch (error) {
 		ctx.ui.notify(
-			`${error instanceof TaskError ? error.code : "TASK_ERROR"}: ${error instanceof Error ? error.message : String(error)}`,
+			`${error instanceof TaskError ? error.code : "TASK_ERROR"}: ${taskText(error instanceof Error ? error.message : String(error), 320)}`,
 			"warning",
 		);
 	}
@@ -716,7 +940,7 @@ function memoryProposal(snapshot: TaskSnapshot): string {
 		"以下内容只是 Memory candidate 建议，未写入 Memory，也未获得 verified 状态。",
 		`来源 taskId=${snapshot.task.taskId}`,
 		`场景/目标：${snapshot.task.goal}`,
-		`实际步骤：${snapshot.steps.map((step) => `${step.title}:${step.status}`).join("；")}`,
+		`实际步骤：${snapshot.steps.map((step) => `${step.title}:${step.status}（验收 ${step.verificationStatus ?? "unknown"}）`).join("；")}`,
 		`验证方式：${
 			snapshot.evidence
 				.filter((item) => item.confidenceClass !== "model_claim")

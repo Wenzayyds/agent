@@ -21,12 +21,7 @@ const image =
 	process.env.PI_TEST_PYTEST_IMAGE ?? "sha256:309133b814f07b1ec715984cdaf5c35f26cf1e0500bc85732442b69af5ca753f";
 const source = "def advance(value):\n    return value\n";
 const file = "counter.py";
-const draft = JSON.stringify({
-	kind: "draft",
-	draft: {
-		criteria: [{ id: "advance", text: "Advance zero by one." }],
-		cases: [{ id: "zero", criterionId: "advance", module: "counter", call: "advance", args: [0], expected: 1 }],
-	},
+const draft = JSON.stringify({kind:"generated",source:"from counter import advance\ndef test_zero(): assert advance(0)==1\n"
 });
 type Scenario =
 	| "repair"
@@ -211,7 +206,7 @@ describe.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))(
 				{ role: "code", name: "finish_repair", denied: false },
 				{ role: "code", name: "finish_repair", denied: false },
 			]);
-			expect(seen.wire.map(r => r.jsonMode)).toEqual([{type:"json_object"},{type:"json_object"},undefined,undefined,undefined,undefined,undefined]);
+			expect(seen.wire.map(r => r.jsonMode)).toEqual([undefined,undefined,undefined,undefined,undefined,undefined,undefined]);
 			expect(seen.wire[5].includesFailure).toBe(true);
 			expect(seen.requests?.map((r) => r.reservationDiagnostics.outputTokenLimit)).toEqual(
 				seen.wire.map((r) => r.maxTokens),

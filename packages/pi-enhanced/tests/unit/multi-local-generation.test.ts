@@ -13,6 +13,10 @@ it("preserves the original task and only permits known collected cases for cover
 	});
 	expect(prompt).toContain(goal);
 	expect(prompt).toContain(target);
+	expect(prompt).toContain("Never use !=");
+	expect(prompt).toContain("exact relative paths");
+	expect(prompt).toContain("in the same test");
+	expect(prompt).toContain("no expressions");
 	const reply = { kind: "covered", criteria: [{ id: "zero", text: "zero remains open", tests: [target] }] };
 	expect(parseTestGenerationReply(JSON.stringify(reply), "auto", [target])).toEqual(reply);
 	expect(() => parseTestGenerationReply(JSON.stringify(reply), "generated", [target])).toThrow();

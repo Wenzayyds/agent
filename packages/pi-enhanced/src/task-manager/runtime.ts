@@ -65,7 +65,12 @@ export class TaskRuntime {
 				options.config,
 				options.scope,
 				undefined,
-				new TaskService(provider, options.config.maximumSteps, options.pytestSource),
+				new TaskService(
+					provider,
+					options.config.maximumSteps,
+					options.pytestSource,
+					options.config.controlledFiles,
+				),
 			);
 		} catch (error) {
 			return new TaskRuntime(
@@ -185,16 +190,18 @@ export class TaskRuntime {
 			step.validation.toolName === event.toolName &&
 			step.validation.inputDigest === attempt.inputDigest &&
 			step.validation.expectedExitCode === metadata.exitCode;
+		const observation =
+			validated && snapshot && step ? this.service.commandObservation(snapshot, step, attempt.attemptId) : undefined;
 		this.service.addEvidence({
 			taskId: binding.taskId,
 			stepId: binding.stepId,
-			kind: validated ? "validated_command" : "tool_result",
+			kind: observation ? "validated_command" : "tool_result",
 			sourceRef: `tool:${event.toolCallId}`,
 			toolCallId: event.toolCallId,
 			attemptId: attempt.attemptId,
 			outcome: event.isError ? "failed" : "succeeded",
-			confidenceClass: event.isError ? "failed" : validated ? "validated" : "observed",
-			digestSource: JSON.stringify(metadata),
+			confidenceClass: event.isError ? "failed" : observation ? "validated" : "observed",
+			digestSource: observation ?? JSON.stringify(metadata),
 			inputDigest: attempt.inputDigest,
 			...(attempt.resultDigest ? { resultDigest: attempt.resultDigest } : {}),
 		});
@@ -217,10 +224,9 @@ export class TaskRuntime {
 		if (!binding || binding.taskId !== taskId) return null;
 		const value = this.service.get(taskId);
 		if (!value) return null;
-		const modelPlanSession =
-			this.config.mode === "v2"
-				? this.service.provider.modelPlanEvents(taskId).find((e) => e.type === "v2_create")?.data.session
-				: undefined;
+		const events = this.config.mode === "v2" ? this.service.provider.modelPlanEvents(taskId) : [];
+		const modelPlanSession = events.find((e) => e.type === "v2_create")?.data.session;
+		const replans = events.filter((e) => e.type === "v2_replan");
 		return {
 			taskId,
 			...(typeof modelPlanSession === "string" ? { modelPlanSession } : {}),
@@ -246,13 +252,25 @@ export class TaskRuntime {
 				.getAttempts(taskId)
 				.filter((attempt) => attempt.state === "needs_reconciliation").length,
 			observedAt: Date.now(),
-			steps: value.steps.map(({ stepId, title, status, expectedOutcome, dependsOn }) => ({
-				stepId,
-				title,
-				status,
-				expectedOutcome,
-				dependsOn,
-			})),
+			steps: value.steps.map(
+				({ stepId, title, status, verificationStatus, expectedOutcome, dependsOn, validation }) => ({
+					...(validation?.kind === "pytest" && { testTarget: validation.target }),
+					...(replans.some(
+						(e) => Array.isArray(e.data.addedDependencies) && e.data.addedDependencies.includes(stepId),
+					) && { recovery: true }),
+					...(status === "blocked" && {
+						blockedReason: replans.some((e) => e.data.blockedStepId === stepId)
+							? "waiting_for_recovery"
+							: "blocked",
+					}),
+					verificationStatus,
+					stepId,
+					title,
+					status,
+					expectedOutcome,
+					dependsOn,
+				}),
+			),
 		};
 	}
 }
@@ -277,12 +295,18 @@ function resultMetadata(result: unknown): { isObject: boolean; exitCode?: number
 	const value = result as Record<string, unknown>;
 	const details =
 		value.details && typeof value.details === "object" ? (value.details as Record<string, unknown>) : undefined;
+	// Pi shell tools publish exit_code in structuredContent. Reject conflicting legacy metadata.
+	const structured = value.structuredContent;
+	const codes = [
+		structured && typeof structured === "object" && "exit_code" in structured ? structured.exit_code : undefined,
+		details?.exitCode,
+		value.exitCode,
+	].filter((code) => code !== undefined);
+	const first = codes[0];
 	const exitCode =
-		typeof details?.exitCode === "number"
-			? details.exitCode
-			: typeof value.exitCode === "number"
-				? value.exitCode
-				: undefined;
+		typeof first === "number" && Number.isSafeInteger(first) && codes.every((code) => code === first)
+			? first
+			: undefined;
 	const testCount = typeof details?.testCount === "number" ? details.testCount : undefined;
 	return {
 		isObject: true,

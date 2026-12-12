@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,7 +11,7 @@ import { TaskError } from "../../src/task-manager/errors.ts";
 import { createTaskStorageScope, TaskProvider } from "../../src/task-manager/provider.ts";
 import { createCheckpoint, recoveryPreflight } from "../../src/task-manager/recovery.ts";
 import type { TaskManagerConfig } from "../../src/task-manager/config.ts";
-import { TaskRuntime } from "../../src/task-manager/runtime.ts";
+import { TaskRuntime,digestToolInput } from "../../src/task-manager/runtime.ts";
 import { TaskService } from "../../src/task-manager/service.ts";
 
 const roots: string[] = [];
@@ -218,4 +219,155 @@ it("requires a matching Sandbox receipt for a pytest step even after manual atte
 	service.addEvidence({ taskId: id, stepId: "test", kind: "manual_review", sourceRef: "user",
 		outcome: "succeeded", confidenceClass: "manual_attested", digestSource: "pytest passed" });
 	expect(() => service.transitionStep(id, "test", 3, "completed")).toThrow(/pytest/i);
+});
+
+it.each(["human", "file_sha256"] as const)(
+	"binds %s acceptance to the current file and rejects unrelated evidence",
+	(kind) => {
+		const { service, root } = fixture();
+		const relativePath = "review.txt";
+		writeFileSync(join(root, relativePath), "ready");
+		const expectedSha256 = createHash("sha256").update("ready").digest("hex");
+		const validation =
+			kind === "human" ? { kind, relativePath, reason: "Check wording" } : { kind, relativePath, expectedSha256 };
+		const plan = service.create(
+			"Review",
+			[{ stepId: "doc", title: "Doc", expectedOutcome: "Checked", validation }],
+			"s",
+			null,
+		);
+		const taskId = plan.task.taskId;
+		service.transitionStep(taskId, "doc", 1, "running");
+		service.transitionStep(taskId, "doc", 2, "verifying");
+		service.addEvidence({
+			taskId,
+			stepId: "doc",
+			kind: "user_approval",
+			sourceRef: "user:s",
+			outcome: "succeeded",
+			confidenceClass: "manual_attested",
+			digestSource: "wrong",
+		});
+		const complete = () => service.transitionStep(taskId, "doc", 3, "completed");
+		expect(complete).toThrow();
+		if (kind === "human") service.attestFile(taskId, "doc", "s", "approved", service.fileReviewDigest(taskId, "doc"));
+		else service.validateFileStep(taskId, "doc");
+		writeFileSync(join(root, relativePath), "changed");
+		expect(complete).toThrow();
+		writeFileSync(join(root, relativePath), "ready");
+		expect(complete().steps[0]?.verificationStatus).toBe("passed");
+		writeFileSync(join(root, relativePath), "changed again");
+		expect(service.get(taskId)?.steps[0]?.verificationStatus).toBe("unverified");
+	},
+);
+
+it("invalidates the previous command when later steps change the workspace", () => {
+	const { service, root } = fixture();
+	const args = { command: "npm test" };
+	const {
+		task: { taskId },
+	} = service.create(
+		"Build",
+		[
+			{
+				stepId: "a",
+				title: "check",
+				expectedOutcome: "success",
+				validation: {
+					kind: "command_exit",
+					toolName: "bash",
+					inputDigest: digestToolInput(args),
+					expectedExitCode: 0,
+				},
+			},
+			{
+				stepId: "b",
+				title: "write",
+				expectedOutcome: "write output",
+				dependsOn: ["a"],
+				validation: {
+					kind: "file_sha256",
+					relativePath: "out.txt",
+					expectedSha256: createHash("sha256").update("new").digest("hex"),
+				},
+			},
+		],
+		"s",
+		null,
+	);
+	const runtime = new TaskRuntime(
+		"ready",
+		{
+			enabled: true,
+			modelPlanTool: false,
+			contextSummary: false,
+			maximumTasks: 10,
+			maximumSteps: 10,
+			maximumEvents: 1000,
+			controlledFiles: [],
+		},
+		undefined,
+		undefined,
+		service,
+	);
+	const ctx = { sessionManager: { getSessionId: () => "s" } } as ExtensionContext;
+	service.transitionTask(taskId, 1, "queued");
+	service.transitionTask(taskId, 2, "running");
+	for (const id of ["a", "b"]) {
+		service.bind(taskId, id, "s", null);
+		service.transitionStep(taskId, id, 1, "running");
+		const toolName = id === "a" ? "bash" : "edit";
+		runtime.onToolStart(
+			{ type: "tool_execution_start", toolCallId: id, toolName, args: id === "a" ? args : { path: "out.txt" } },
+			ctx,
+		);
+		if (id === "b") writeFileSync(join(root, "out.txt"), "new");
+		runtime.onToolEnd(
+			{ type: "tool_execution_end", toolCallId: id, toolName, result: { details: { exitCode: 0 } }, isError: false },
+			ctx,
+		);
+		if (id === "b") service.validateFileStep(taskId, id);
+		service.transitionStep(taskId, id, 2, "verifying");
+		service.transitionStep(taskId, id, 3, "completed");
+	}
+	const current = service.get(taskId)!;
+	const verify = service.transitionTask(taskId, current.task.revision, "verifying");
+	expect(() => service.transitionTask(taskId, verify.task.revision, "completed")).toThrow(/evidence/);
+	expect(current.steps[0]?.verificationStatus).toBe("unverified");
+});
+
+it("does not release a legacy progress step while a write is unsettled", () => {
+	const { service } = fixture();
+	const {
+		task: { taskId },
+	} = service.create("Review", [{ stepId: "doc", title: "Review", expectedOutcome: "Reviewed" }], "s", null);
+	service.transitionTask(taskId, 1, "queued");
+	service.transitionTask(taskId, 2, "running");
+	service.transitionStep(taskId, "doc", 1, "running");
+	service.addEvidence({
+		taskId,
+		stepId: "doc",
+		kind: "manual_review",
+		sourceRef: "user:s",
+		outcome: "succeeded",
+		confidenceClass: "manual_attested",
+		digestSource: "before write",
+	});
+	service.provider.startAttempt({
+		attemptId: "write",
+		taskId,
+		stepId: "doc",
+		sessionId: "s",
+		toolCallId: "editing",
+		toolName: "edit",
+		state: "started",
+		riskClass: "mutating",
+		idempotencyKey: "key",
+		inputDigest: "a".repeat(64),
+		startedAt: Date.now(),
+	});
+	service.transitionStep(taskId, "doc", 2, "verifying");
+	expect(() => service.transitionStep(taskId, "doc", 3, "completed")).toThrow(/evidence/);
+	expect(service.provider.markOpenAttemptsForReconciliation(Date.now())).toBe(1);
+	expect(service.get(taskId)?.task.status).toBe("needs_reconciliation");
 });

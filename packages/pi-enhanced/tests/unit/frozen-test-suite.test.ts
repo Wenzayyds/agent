@@ -1,36 +1,22 @@
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadSuiteCheckpoint, saveSuiteData } from "../../src/multi-local/suite-checkpoint.ts";
+import type { DelegationState } from "../../src/multi-local/protocol.ts";
 import { createHash } from "node:crypto";
 import { expect, it } from "vitest";
-import {
-	freezeTestSuite,
-	generatePytest,
-	verifyFrozenSuite,
-	gradeFrozenSuite,
-} from "../../src/multi-local/frozen-suite.ts";
+import { freezeTestSuite, verifyFrozenSuite, gradeFrozenSuite } from "../../src/multi-local/frozen-suite.ts";
 import type { PytestEvidence, PytestResult } from "../../src/sandbox/pytest.ts";
 
 const plan = {
 	criteria: [{ id: "positive", text: "Preserve positive values" }],
-	cases: [{ id: "keeps_positive", criterionId: "positive", module: "calc", call: "clamp", args: [3], expected: 3 }],
 };
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
-it("requires each generated assertion to call an authorized implementation and check a literal or exception", () => {
-	const generated = generatePytest(plan, ["calc.py"]);
-	expect(generated.content).toContain("assert");
-	const feature = generatePytest({ ...plan, cases: [{ ...plan.cases[0], requireApi: true }] }, ["calc.py"]);
-	expect(feature.content).toContain("assert callable(subject)");
-	expect(generated.mapping).toEqual({ test_keeps_positive: "positive" });
-	for (const invalid of [
-		{ ...plan, cases: [] },
-		{ ...plan, code: "assert True" },
-		{ ...plan, cases: [{ ...plan.cases[0], module: "sys" }] },
-		{ ...plan, cases: [{ ...plan.cases[0], call: "__getattribute__" }] },
-		{ ...plan, cases: [{ ...plan.cases[0], skip: true }] },
-		{ ...plan, criteria: [...plan.criteria, { id: "uncovered", text: "untested" }] },
-	])
-		expect(() => generatePytest(invalid, ["calc.py"])).toThrow();
-});
 it("freezes the exact tested files, scope, goal assertions and pre-existing failures", () => {
-	const generated = generatePytest(plan, ["calc.py"]);
+	const generated = {
+		content: "from calc import clamp\ndef test_keeps_positive():\n    assert clamp(3)==3\n",
+		mapping: { test_keeps_positive: "positive" },
+	};
 	const path = "generated/test_goal.py";
 	const legacy = "tests/test_old.py";
 	const policy = { image: "sha256:" + "a".repeat(64), files: ["calc.py", path, legacy], tests: [path, legacy] };
@@ -53,6 +39,7 @@ it("freezes the exact tested files, scope, goal assertions and pre-existing fail
 			scope: hash("scope"),
 			complete: true,
 			assertionsChecked: true,
+			checkedSources: [path],
 			assertionNodes: [node],
 			tests: [node, past, stable],
 			failures: { [node]: localSignature, [past]: hash("existing") },
@@ -140,4 +127,20 @@ it("freezes the exact tested files, scope, goal assertions and pre-existing fail
 			{ ...outcome, failed: 1, passed: 2 },
 		),
 	).toThrow();
+});
+
+it("rejects inline and referenced pre-source preparations without rewriting the old checkpoint", () => {
+	const dir = mkdtempSync(join(tmpdir(), "task-legacy-"));
+	try {
+		const old = { preparation: { format: 1, generated: { cases: [] } } };
+		const suiteCheckpoint = saveSuiteData(dir, old);
+		const path = join(dir, "artifacts", suiteCheckpoint + ".json");
+		const original = readFileSync(path);
+		for (const state of [{ suiteCheckpoint }, old]) {
+			expect(() => loadSuiteCheckpoint(dir, state as unknown as DelegationState)).toThrow("MA4_REPREPARE_REQUIRED");
+		}
+		expect(readFileSync(path)).toEqual(original);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

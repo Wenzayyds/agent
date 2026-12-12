@@ -35,10 +35,17 @@ export class TaskProvider {
 	private readonly maximumEvents: number;
 	private closed = false;
 
-	constructor(scope: TaskStorageScope, limits: { maximumTasks?: number; maximumEvents?: number } = {}) {
+	constructor(
+		scope: TaskStorageScope,
+		limits: { maximumTasks?: number; maximumEvents?: number; readOnly?: boolean } = {},
+	) {
 		this.scope = scope;
 		this.maximumTasks = limits.maximumTasks ?? 200;
 		this.maximumEvents = limits.maximumEvents ?? 10_000;
+		if (limits.readOnly) {
+			this.database = new DatabaseSync(scope.databasePath, { readOnly: true, timeout: 1500 });
+			return;
+		}
 		ensureStorage(scope);
 		this.database = new DatabaseSync(scope.databasePath, { enableForeignKeyConstraints: true, timeout: 1_500 });
 		try {
@@ -141,9 +148,32 @@ export class TaskProvider {
 		).map(stepFromRow);
 		const evidence = (
 			this.database
-				.prepare("SELECT * FROM task_evidence WHERE task_id=? ORDER BY observed_at, evidence_id")
+				.prepare("SELECT * FROM task_evidence WHERE task_id=? ORDER BY observed_at, rowid")
 				.all(taskId) as unknown as EvidenceRow[]
 		).map(evidenceFromRow);
+		// Derive the read model from the committed rule, status and evidence. Old rows have no implicit pass.
+		for (const step of steps) {
+			const rule = step.validation;
+			const latest = evidence.findLast((e) => e.stepId === step.stepId && e.kind === "sandbox_pytest");
+			step.verificationStatus = !rule
+				? "unknown"
+				: rule.kind === "none"
+					? "not_required"
+					: latest?.outcome === "failed"
+						? "failed"
+						: step.status === "completed" &&
+								evidence.some(
+									(e) =>
+										e.stepId === step.stepId &&
+										(e.confidenceClass === "validated" ||
+											(rule.kind === "human" &&
+												e.kind === "file_review" &&
+												e.confidenceClass === "manual_attested")) &&
+										e.outcome === "succeeded",
+								)
+							? "passed"
+							: "unverified";
+		}
 		const checkpoint = this.database
 			.prepare("SELECT * FROM task_checkpoints WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1")
 			.get(taskId) as CheckpointRow | undefined;
@@ -201,14 +231,50 @@ export class TaskProvider {
 	}
 
 	/** Bind a generated validation target once, in the transaction that freezes the suite. */
-	bindFrozenPytest(taskId: string, stepId: string, expectedRevision: number, target: string, expectedSha256: string) {
-		this.require(taskId);
-		const change = this.database.prepare(
-			"UPDATE task_steps SET validation_json=?, revision=revision+1 WHERE task_id=? AND step_id=? AND revision=? AND validation_json IS NULL AND status='running'"
-		).run(JSON.stringify({kind:"pytest",target,expectedSha256}),taskId,stepId,expectedRevision);
-		if (change.changes !== 1) throw new TaskError("TASK_REVISION_CONFLICT", "Validation already bound or step changed");
-		this.appendEvent(taskId, "step_validation_frozen", "ma1-coordinator", {stepId,target,expectedSha256},Date.now());
-		this.writeSnapshot(taskId,Date.now());
+	bindFrozenPytest(
+		taskId: string,
+		stepId: string,
+		expectedRevision: number,
+		target: string,
+		expectedSha256: string,
+		registration?: {
+			sessionId: string;
+			suiteId: string;
+			checkpoint: string;
+			policyHash: string;
+			planRevision: number;
+		},
+	) {
+		const current = this.require(taskId);
+		const step = current.steps.find((s) => s.stepId === stepId);
+		if (
+			registration &&
+			(step?.validation?.kind !== "prepare_pytest" ||
+				current.task.planRevision !== registration.planRevision ||
+				current.task.status !== "running")
+		)
+			throw Error("TASK_REGISTRATION_STALE");
+		const change = this.database
+			.prepare(
+				"UPDATE task_steps SET validation_json=?, revision=revision+1 WHERE task_id=? AND step_id=? AND revision=? AND (validation_json IS NULL OR (?=1 AND json_extract(validation_json,'$.kind')='prepare_pytest')) AND status='running'",
+			)
+			.run(
+				JSON.stringify({ kind: "pytest", target, expectedSha256, ...registration }),
+				taskId,
+				stepId,
+				expectedRevision,
+				registration ? 1 : 0,
+			);
+		if (change.changes !== 1)
+			throw new TaskError("TASK_REVISION_CONFLICT", "Validation already bound or step changed");
+		this.appendEvent(
+			taskId,
+			"step_validation_frozen",
+			registration ? "host:pytest" : "ma1-coordinator",
+			{ stepId, target, expectedSha256, ...registration },
+			Date.now(),
+		);
+		this.writeSnapshot(taskId, Date.now());
 	}
 
 	setStepStatus(
@@ -418,6 +484,19 @@ export class TaskProvider {
 		});
 	}
 
+	recordBlock(taskId: string, revision: number, reason: string) {
+		this.transaction(() => {
+			if (this.require(taskId).task.revision !== revision) throw Error("TASK_REVISION_CONFLICT");
+			this.appendEvent(
+				taskId,
+				"v2_blocked",
+				"host:product",
+				{ revision, reason: /^[A-Z0-9_]{1,96}$/.test(reason) ? reason : "TASK_BLOCKED" },
+				Date.now(),
+			);
+		});
+	}
+
 	finishBudgetRun(
 		taskId: string,
 		sourceRef: string,
@@ -572,6 +651,21 @@ export class TaskProvider {
 		});
 	}
 
+	recordPreparation(
+		taskId: string,
+		record: { event: string; stepId: string; checkpoint: string; runs: number; spentMs: number },
+	) {
+		this.transaction(() => {
+			this.require(taskId);
+			this.appendEvent(taskId, "v2_preparation", "host:pytest", record, Date.now());
+		});
+	}
+	reserveExecution(taskId: string, record: { stepId: string; ms: number; callId: string }) {
+		this.transaction(() => {
+			this.require(taskId);
+			this.appendEvent(taskId, "v2_execution", "host:pytest", record, Date.now());
+		});
+	}
 	modelPlanEvents(taskId: string): Array<{ type: string; source: string; at: number; data: Record<string, unknown> }> {
 		this.require(taskId);
 		const rows = this.database
@@ -597,6 +691,7 @@ export class TaskProvider {
 		type: "v2_create" | "v2_advance" | "v2_replan",
 		data: Record<string, unknown>,
 		mutate: () => TaskSnapshot,
+		checkpoint?: (snapshot: TaskSnapshot) => void,
 	): TaskSnapshot {
 		return this.transaction(() => {
 			const count = this.database
@@ -617,20 +712,37 @@ export class TaskProvider {
 			const snapshot = mutate();
 			this.appendEvent(snapshot.task.taskId, type, source, data, Date.now());
 			this.writeSnapshot(snapshot.task.taskId, Date.now());
+			checkpoint?.(snapshot);
 			return snapshot;
 		});
 	}
 
-	appendModelSteps(taskId: string, expectedRevision: number, steps: readonly TaskStep[]): TaskSnapshot {
+	insertRecovery(current: TaskSnapshot, target: TaskStep, added: readonly TaskStep[]): TaskSnapshot {
+		const { taskId, revision, planRevision } = current.task;
 		return this.transaction(() => {
-			const current = this.require(taskId);
-			if (current.task.revision !== expectedRevision) this.throwMissingOrConflict(taskId);
-			for (const step of steps) this.insertStep(step);
-			this.database
+			const changed = this.database
 				.prepare(
-					"UPDATE tasks SET revision=revision+1,plan_revision=plan_revision+1,updated_at=? WHERE task_id=? AND project_id=?",
+					"UPDATE tasks SET revision=revision+1,plan_revision=plan_revision+1,updated_at=? WHERE task_id=? AND project_id=? AND revision=? AND plan_revision=? AND status='running'",
 				)
-				.run(Date.now(), taskId, this.scope.projectId);
+				.run(Date.now(), taskId, this.scope.projectId, revision, planRevision);
+			if (changed.changes !== 1) this.throwMissingOrConflict(taskId);
+			for (const step of added) this.insertStep(step);
+			const dependencies = [...target.dependsOn, ...added.map((s) => s.stepId)];
+			const blocked = this.database
+				.prepare(
+					"UPDATE task_steps SET depends_on_json=?,status='blocked',revision=revision+1 WHERE task_id=? AND step_id=? AND revision=? AND status='running'",
+				)
+				.run(JSON.stringify(dependencies), taskId, target.stepId, target.revision);
+			if (blocked.changes !== 1) this.throwMissingOrConflict(taskId);
+			// Carry forward the exact frozen registrations. The attempt watermark invalidates old receipts.
+			for (const step of current.steps) {
+				const rule = step.validation;
+				if (rule?.kind !== "pytest" || !rule.suiteId) continue;
+				if (rule.planRevision !== planRevision) throw Error("TASK_REGISTRATION_STALE");
+				this.database
+					.prepare("UPDATE task_steps SET validation_json=? WHERE task_id=? AND step_id=?")
+					.run(JSON.stringify({ ...rule, planRevision: planRevision + 1 }), taskId, step.stepId);
+			}
 			return this.require(taskId);
 		});
 	}
@@ -641,6 +753,13 @@ export class TaskProvider {
 				.prepare("SELECT * FROM task_attempts WHERE task_id=? ORDER BY rowid")
 				.all(taskId) as unknown as AttemptRow[]
 		).map(attemptFromRow);
+	}
+
+	hasVisibleBinding(taskId: string, session: string, branch: readonly string[]) {
+		const rows = this.database
+			.prepare("SELECT branch_leaf_id FROM task_session_bindings WHERE task_id=? AND session_id=?")
+			.all(taskId, session);
+		return rows.some((row) => row.branch_leaf_id === "" || branch.includes(String(row.branch_leaf_id)));
 	}
 
 	hasSessionBinding(taskId: string, sessionId: string, branchLeafId: string | null): boolean {

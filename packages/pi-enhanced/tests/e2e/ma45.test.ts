@@ -26,15 +26,7 @@ const source = "def increment(value):\n    return value\n";
 const filename = "calc.py";
 const goal = "Repair increment(value) to return the argument plus one, including for zero.";
 const request = { goal, editFiles: [filename], testSource: "generated", intent: "bug", diagnose: false } as const;
-const draft = {
-	kind: "draft",
-	draft: {
-		criteria: [{ id: "addition", text: "Add one even when the value is zero." }],
-		cases: [
-			{ id: "positive", criterionId: "addition", module: "calc", call: "increment", args: [5], expected: 6 },
-			{ id: "zero", criterionId: "addition", module: "calc", call: "increment", args: [0], expected: 1 },
-		],
-	},
+const draft = {kind:"generated",source:"from calc import increment\ndef test_positive(): assert increment(5)==6\ndef test_zero(): assert increment(0)==1\n"
 };
 
 async function fixture(settings: { reply?: unknown; correctFirst?: boolean; budget?: number } = {}) {
@@ -276,7 +268,7 @@ describe.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))(
 				label: "invalid import",
 				reply: {
 					...draft,
-					draft: { ...draft.draft, cases: [{ ...draft.draft.cases[0], call: "missing_export" }] },
+					source:draft.source.replaceAll("increment","missing_export"),
 				},
 				attempts: 2,
 			},
@@ -399,7 +391,7 @@ describe.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))("MA45 r
 	}, 60000);
 	it("accepts coverage of existing behavior without modifying source or manufacturing a baseline failure", async () => {
 		const f = await fixture({
-			reply: { ...draft, draft: { ...draft.draft, cases: [{ ...draft.draft.cases[0], expected: 5 }] } },
+			reply: { ...draft, source:"from calc import increment\ndef test_positive(): assert increment(5)==5\n" },
 		});
 		try {
 			const result = await runMultiLocal(f.options, {

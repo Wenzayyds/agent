@@ -4,8 +4,8 @@ import { lstatSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { CONTROLLED_IMAGE } from "../../benchmarks/real-agent/controlled-cases.ts";
-import type { SandboxConfig } from "../../src/sandbox/config.ts";
+import { loadSandboxConfig, type SandboxConfig } from "../../src/sandbox/config.ts";
+const CONTROLLED_IMAGE = loadSandboxConfig({}).image;
 export function dockerImageAvailable(image = CONTROLLED_IMAGE): boolean {
 	return spawnSync("docker", ["image", "inspect", image], { stdio: "ignore", timeout: 10000 }).status === 0;
 }

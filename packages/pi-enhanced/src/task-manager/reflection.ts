@@ -1,9 +1,13 @@
 import type { TaskRuntimeBinding, TaskSnapshot } from "./contracts.ts";
-import { dependenciesComplete } from "./plan.ts";
 import type { TaskService } from "./service.ts";
 
 /** Move to the next work item only after the service verifies the current Docker snapshot. */
-export function advanceTestedStep(service: TaskService, binding: TaskRuntimeBinding, toolCallId: string) {
+export function advanceTestedStep(
+	service: TaskService,
+	binding: TaskRuntimeBinding,
+	toolCallId: string,
+	host?: { check: (snapshot: TaskSnapshot) => void; checkpoint?: (snapshot: TaskSnapshot) => void },
+) {
 	const { taskId, stepId } = binding;
 	const snapshot = service.get(taskId);
 	const step = snapshot?.steps.find((s) => s.stepId === stepId);
@@ -26,12 +30,12 @@ export function advanceTestedStep(service: TaskService, binding: TaskRuntimeBind
 				: snapshot;
 		const checked = verifying.steps.find((s) => s.stepId === stepId)!;
 		const completed = service.transitionStep(taskId, stepId, checked.revision, "completed", "sandbox:pytest");
-		const next = completed.steps.find((s) => s.status === "pending" && dependenciesComplete(s, completed.steps));
-		return next ? service.transitionStep(taskId, next.stepId, next.revision, "running", "sandbox:pytest") : completed;
+		if (host && completed.steps.some((s) => s.status === "blocked")) host.check(completed);
+		const advanced = service.continuePlan(completed, "sandbox:pytest");
+		host?.checkpoint?.(advanced);
+		return advanced;
 	});
-	const next = result.steps.find((s) => s.status === "running");
-	if (next) service.bind(taskId, next.stepId, binding.sessionId, binding.branchLeafId);
-	else service.unbind();
+	service.bindPlan(result, binding.sessionId, binding.branchLeafId);
 	return result;
 }
 

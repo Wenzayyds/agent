@@ -1,7 +1,5 @@
-import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { assertSandboxContainerOwner, SANDBOX_CONTAINER_OWNER_LABEL } from "../../src/sandbox/config.ts";
 import type { BudgetGatewayStatus, RunningBudgetGateway } from "./budget-gateway.ts";
 import { gatewayEvidence } from "./gateway-integration.ts";
 
@@ -42,21 +40,4 @@ export async function finalizeAgentExecution(
 	return { gatewayStatus: gatewayStatus!, containersRemoved };
 }
 
-export function removeRunContainers(containerOwner: string): boolean {
-	assertSandboxContainerOwner(containerOwner);
-	const ownerFilter = "label=" + SANDBOX_CONTAINER_OWNER_LABEL + "=" + containerOwner;
-	const list = () =>
-		execFileSync(
-			"docker",
-			["ps", "-a", "--no-trunc", "--filter", ownerFilter, "--format", "{{.ID}}"],
-			{ encoding: "utf8", timeout: 10_000, windowsHide: true },
-		)
-			.trim()
-			.split(/\s+/u)
-			.filter(Boolean);
-	for (const id of list()) {
-		if (!/^[a-f0-9]{64}$/u.test(id)) throw new Error("EVAL_SANDBOX_CLEANUP_ID_INVALID");
-		execFileSync("docker", ["rm", "-f", id], { timeout: 10_000, windowsHide: true, stdio: "ignore" });
-	}
-	return list().length === 0;
-}
+export {removeRunContainers} from "../../src/sandbox/cleanup.ts";

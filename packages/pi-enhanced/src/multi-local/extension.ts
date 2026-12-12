@@ -1,10 +1,10 @@
 import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { loadSandboxConfig } from "../sandbox/config.ts";
-import { isBudgetGatewayModel } from "../../benchmarks/real-agent/budget-gateway.ts";
-import { isMultiAgentPytestPolicy } from "./test-source.ts";
+import { isBudgetGatewayModel } from "../shared/budget-gateway.ts";
 import { runMultiLocal } from "./coordinator.ts";
 import { loadRoleModelOverrides } from "./model-config.ts";
 import type { MultiLocalRequest } from "./protocol.ts";
+import { isMultiAgentPytestPolicy } from "./test-source.ts";
 
 export default function multiLocal(pi: ExtensionAPI): void {
 	let active: AbortController | undefined;

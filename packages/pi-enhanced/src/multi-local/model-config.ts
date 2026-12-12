@@ -5,7 +5,7 @@ import {
 	type BudgetGatewayPricing,
 	isBudgetGatewayModel,
 	isBudgetGatewayUpstreamAllowed,
-} from "../../benchmarks/real-agent/budget-gateway.ts";
+} from "../shared/budget-gateway.ts";
 import { ENHANCED_CONFIG_FILE } from "../shared/config.ts";
 import type { AgentRole } from "./protocol.ts";
 

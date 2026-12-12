@@ -5,8 +5,13 @@ import { TaskError } from "./errors.ts";
 
 const MAX_TEXT = 4_000;
 
-export function normalizePlan(taskId: string, inputs: readonly TaskStepInput[], maximumSteps: number): TaskStep[] {
-	if (inputs.length < 1 || inputs.length > maximumSteps) {
+export function normalizePlan(
+	taskId: string,
+	inputs: readonly TaskStepInput[],
+	maximumSteps: number,
+	existing: readonly TaskStep[] = [],
+): TaskStep[] {
+	if (inputs.length < 1 || inputs.length + existing.length > maximumSteps) {
 		throw new TaskError("TASK_VALIDATION_ERROR", `A plan must contain 1-${maximumSteps} steps`);
 	}
 	const steps = inputs.map((input, ordinal): TaskStep => {
@@ -20,7 +25,7 @@ export function normalizePlan(taskId: string, inputs: readonly TaskStepInput[], 
 		return {
 			stepId,
 			taskId,
-			ordinal,
+			ordinal: existing.length + ordinal,
 			title,
 			expectedOutcome,
 			dependsOn,
@@ -30,11 +35,17 @@ export function normalizePlan(taskId: string, inputs: readonly TaskStepInput[], 
 			...(validation ? { validation } : {}),
 		};
 	});
-	validateDag(steps);
+	validateDag([...existing, ...steps]);
 	return steps;
 }
 
 function normalizeValidation(value: StepValidation): StepValidation {
+	if (value.kind === "none") return { kind: "none" };
+	if (value.kind === "prepare_pytest") {
+		if (!["auto", "existing", "generated"].includes(value.source) || !["before", "after"].includes(value.timing))
+			throw new TaskError("TASK_VALIDATION_ERROR", "Invalid test preparation");
+		return { kind: value.kind, source: value.source, timing: value.timing };
+	}
 	if (value.kind === "pytest") {
 		if (
 			typeof value.target !== "string" ||
@@ -61,9 +72,10 @@ function normalizeValidation(value: StepValidation): StepValidation {
 		relativePath.startsWith("/") ||
 		/^[a-z]:/iu.test(relativePath) ||
 		relativePath.split("/").includes("..") ||
-		!/^[a-f0-9]{64}$/u.test(value.expectedSha256)
+		(value.kind !== "human" && (value.kind !== "file_sha256" || !/^[a-f0-9]{64}$/u.test(value.expectedSha256)))
 	)
 		throw new TaskError("TASK_VALIDATION_ERROR", "File validation rule is invalid");
+	if (value.kind === "human") return { kind: "human", relativePath, reason: validText(value.reason, "review reason") };
 	return { kind: "file_sha256", relativePath, expectedSha256: value.expectedSha256 };
 }
 

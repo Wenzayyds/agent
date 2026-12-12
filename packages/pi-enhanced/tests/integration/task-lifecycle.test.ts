@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { createBashTool, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHarness, createTestUiContext, type Harness } from "../../../coding-agent/test/suite/harness.ts";
 import { ENHANCED_CONFIG_FILE } from "../../src/shared/config.ts";
@@ -28,8 +28,10 @@ describe("P4 Task Extension lifecycle", () => {
 		await invoke("enhanced-task-approve", `${created.task.taskId} ${created.task.revision}`); const approved = JSON.parse(notifications.at(-1)!) as { task: { revision: number } };
 		await invoke("enhanced-task-step", `${created.task.taskId} test bind`); await invoke("enhanced-task-step", `${created.task.taskId} test start 1`); let state = JSON.parse(notifications.at(-1)!) as { steps: { revision: number }[] };
 		await harness.session.extensionRunner.emit({ type: "tool_execution_start", toolCallId: "call-test", toolName: "bash", args: commandArgs });
-		await harness.session.extensionRunner.emit({ type: "tool_execution_end", toolCallId: "call-test", toolName: "bash", result: { details: { exitCode: 0, testCount: 3 } }, isError: false, durationMs: 5 });
-		await harness.session.extensionRunner.emit({ type: "tool_execution_end", toolCallId: "call-test", toolName: "bash", result: { details: { exitCode: 0, testCount: 3 } }, isError: false, durationMs: 5 });
+		const bash = createBashTool(commandContext.cwd, { operations: { exec: async () => ({ exitCode: 0 }) } });
+		const result = await bash.execute("call-test", commandArgs);
+		for (let n = 0; n < 2; n++)
+			await harness.session.extensionRunner.emit({ type: "tool_execution_end", toolCallId: "call-test", toolName: "bash", result, isError: false, durationMs: 5 });
 		await invoke("enhanced-task-step", `${created.task.taskId} test verify ${state.steps[0]!.revision}`); state = JSON.parse(notifications.at(-1)!) as { steps: { revision: number }[] };
 		await invoke("enhanced-task-step", `${created.task.taskId} test complete ${state.steps[0]!.revision}`); await invoke("enhanced-task-checkpoint", created.task.taskId); await invoke("enhanced-task-recover", created.task.taskId);
 		const preflight = JSON.parse(notifications.at(-1)!) as { automaticReplayAllowed: boolean; completedStepIds: string[] }; expect(preflight.automaticReplayAllowed).toBe(false); expect(preflight.completedStepIds).toEqual(["test"]); expect(approved.task.revision).toBeGreaterThan(created.task.revision);

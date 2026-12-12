@@ -368,6 +368,9 @@ it.skipIf(!available).each(cases)(
 				sse = reply("enhanced_task_plan_update", {
 					change: {
 						action: "replan",
+						planRevision: parsed.planRevision,
+						blockedStepId: parsed.currentStepId,
+						reason: "Repeated read",
 						taskId: parsed.taskId,
 						revision: parsed.revision,
 						steps: [{ id: "adapt", title: "Change approach", expectedOutcome: "Produce a non-Gold patch" }],

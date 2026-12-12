@@ -28,12 +28,7 @@ import {
 
 const image =
 	process.env.PI_TEST_PYTEST_IMAGE ?? "sha256:309133b814f07b1ec715984cdaf5c35f26cf1e0500bc85732442b69af5ca753f";
-const generated = {
-	kind: "draft",
-	draft: {
-		criteria: [{ id: "increment", text: "advance(5) must return 6" }],
-		cases: [{ id: "positive", criterionId: "increment", module: "counter", call: "advance", args: [5], expected: 6 }],
-	},
+const generated = {kind:"generated",source:"from counter import advance\ndef test_positive(): assert advance(5)==6\n"
 };
 const flash = "deepseek-flash",
 	pro = "deepseek-v4-pro";
@@ -81,15 +76,8 @@ describe.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))(
 					const partial = scenario === "improved" ? "return value + (1 if value < 0 else 0)" : "return value + 0";
 					const draft = structuredClone(generated);
 					if (scenario === "improved")
-						draft.draft.cases.push({
-							id: "negative",
-							criterionId: "increment",
-							module: "counter",
-							call: "advance",
-							args: [-1],
-							expected: 0,
-						});
-					const content =
+						draft.source+="def test_negative(): assert advance(-1)==0\n";
+ const content =
 						id === 1
 							? textSse(JSON.stringify(draft), 101, 15)
 							: id === 2

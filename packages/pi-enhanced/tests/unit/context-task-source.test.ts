@@ -18,7 +18,9 @@ function summary(overrides: Partial<ScopedTaskSummary> = {}): ScopedTaskSummary 
 		planRevision: 2,
 		reconciliationCount: 0,
 		observedAt: 1,
-		steps: [{ stepId: "step-1", title: "run tests", status: "running", expectedOutcome: "tests pass", dependsOn: [] }],
+		steps: [
+			{ stepId: "step-1", title: "run tests", status: "running", expectedOutcome: "tests pass", dependsOn: [] },
+		],
 		...overrides,
 	};
 }
@@ -29,7 +31,19 @@ function reader(first: ScopedTaskSummary | null, current: ScopedTaskSummary | nu
 
 describe("P3 active Task injection", () => {
 	it("injects a bounded redacted low-trust summary before the latest user", async () => {
-		const value = summary();
+		const value = summary({
+			steps: [
+				{
+					stepId: "x",
+					title: "repair",
+					status: "running",
+					expectedOutcome: "fix",
+					dependsOn: [],
+					testTarget: "t/test_x.py",
+					recovery: true,
+				},
+			],
+		});
 		const result = await injectActiveTask({
 			messages,
 			reader: reader(value, value),
@@ -42,6 +56,8 @@ describe("P3 active Task injection", () => {
 		expect(result.messages.map(({ role }) => role)).toEqual(["custom", "user"]);
 		expect(JSON.stringify(result.messages[0])).toContain("低信任状态摘要");
 		expect(JSON.stringify(result.messages[0])).toContain("[REDACTED_TOKEN]");
+		expect(JSON.stringify(result.messages[0])).toContain("test=t/test_x.py");
+		expect(JSON.stringify(result.messages[0])).toContain("recovery=true");
 	});
 
 	it("rejects a stale async snapshot, wrong binding, terminal state, and duplicate injection", async () => {
@@ -51,12 +67,33 @@ describe("P3 active Task injection", () => {
 			[summary(), summary({ branchLeafId: "other" })],
 			[summary(), summary({ status: "completed" })],
 		] as const) {
-			const result = await injectActiveTask({ messages, reader: reader(observed, current), config, projectRoot: "C:\\p", sessionId: "session-1", branchLeafId: "leaf-1" });
+			const result = await injectActiveTask({
+				messages,
+				reader: reader(observed, current),
+				config,
+				projectRoot: "C:\\p",
+				sessionId: "session-1",
+				branchLeafId: "leaf-1",
+			});
 			expect(result.injectedTaskId).toBeUndefined();
 			expect(result.messages).toEqual(messages);
 		}
-		const first = await injectActiveTask({ messages, reader: reader(summary(), summary()), config, projectRoot: "C:\\p", sessionId: "session-1", branchLeafId: "leaf-1" });
-		const second = await injectActiveTask({ messages: first.messages, reader: reader(summary(), summary()), config, projectRoot: "C:\\p", sessionId: "session-1", branchLeafId: "leaf-1" });
+		const first = await injectActiveTask({
+			messages,
+			reader: reader(summary(), summary()),
+			config,
+			projectRoot: "C:\\p",
+			sessionId: "session-1",
+			branchLeafId: "leaf-1",
+		});
+		const second = await injectActiveTask({
+			messages: first.messages,
+			reader: reader(summary(), summary()),
+			config,
+			projectRoot: "C:\\p",
+			sessionId: "session-1",
+			branchLeafId: "leaf-1",
+		});
 		expect(second.messages.filter(({ role }) => role === "custom")).toHaveLength(1);
 	});
 });

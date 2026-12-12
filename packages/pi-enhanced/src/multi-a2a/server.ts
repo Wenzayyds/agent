@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { join } from "node:path";
 import {
 	AgentCard,
 	type CancelTaskRequest,
@@ -21,15 +21,15 @@ import {
 	ServerCallContext,
 	validateVersion,
 } from "@a2a-js/sdk/server";
-import { removeRunContainers } from "../../benchmarks/real-agent/runner-cleanup.ts";
 import { createProjectScope } from "../memory/project-scope.ts";
-import { isMultiAgentPytestPolicy } from "../multi-local/test-source.ts";
-import { loadSuiteCheckpoint } from "../multi-local/suite-checkpoint.ts";
 import { verifyFrozenSuite } from "../multi-local/frozen-suite.ts";
 import { type DelegationState, digest } from "../multi-local/protocol.ts";
+import { loadSuiteCheckpoint } from "../multi-local/suite-checkpoint.ts";
 import { createTestExecution, pytestPassed, samePytestSnapshot } from "../multi-local/test-execution.ts";
+import { isMultiAgentPytestPolicy } from "../multi-local/test-source.ts";
+import { removeRunContainers } from "../sandbox/cleanup.ts";
 import { assertSandboxWorkspaceIdentity, type SandboxConfig } from "../sandbox/config.ts";
-import { pytestFileVersions, isPytestConfig, type PytestConfig } from "../sandbox/pytest.ts";
+import { isPytestConfig, type PytestConfig, pytestFileVersions } from "../sandbox/pytest.ts";
 import { createTaskPytestEvidence } from "../sandbox/task-evidence.ts";
 import { createTaskStorageScope, TaskProvider } from "../task-manager/provider.ts";
 import {
@@ -38,9 +38,9 @@ import {
 	intentFromRequest,
 	maxBody,
 	parseIntent,
-	remoteSuiteArtifact,
 	type RemoteTestArtifact,
 	type RemoteTestIntent,
+	remoteSuiteArtifact,
 	testIntent,
 	uuid,
 	validateConnection,

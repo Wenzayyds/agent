@@ -131,14 +131,14 @@ jobs:
           PI_ENHANCED_BATCH_N_EVIDENCE: packages/pi-enhanced/batch-j-stub
           PI_ENHANCED_TASK_PAIR_STUB_EVIDENCE: packages/pi-enhanced/batch-j-stub
           PI_ENHANCED_SWE_STUB_EVIDENCE: packages/pi-enhanced/swe-stub
-      - name: Verify V4 local and A2A collaboration with real Docker
+      - name: Verify standalone tasks, local and A2A collaboration with real Docker
         shell: bash
         working-directory: packages/pi-enhanced
         run: |
           set -euo pipefail
           export PI_TEST_PYTEST_IMAGE="$(docker image inspect pi-enhanced-pytest:ci --format '{{.Id}}')"
           [[ "$PI_TEST_PYTEST_IMAGE" =~ ^sha256:[a-f0-9]{64}$ ]]
-          npm exec vitest -- --run tests/e2e/multi-local.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=.ci-v4-vitest.json
+          npm exec vitest -- --run tests/e2e/multi-local.test.ts tests/e2e/test-stage-resume.test.ts tests/e2e/task-product-flow.test.ts --maxWorkers=1 --reporter=default --reporter=json --outputFile=.ci-v4-vitest.json
       - run: node --experimental-strip-types packages/pi-enhanced/scripts/ci/require-docker-evidence.ts packages/pi-enhanced/.ci-sandbox-vitest.json packages/pi-enhanced/.ci-v4-vitest.json
       - if: always()
         uses: actions/upload-artifact@v4

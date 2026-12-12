@@ -1,8 +1,9 @@
-import { gradeFrozenSuite, verifyFrozenSuite, type FrozenTestSuite } from "./frozen-suite.ts";
 import type { SandboxConfig } from "../sandbox/config.ts";
-import { createPytestExecutor, pytestFileVersions, type PytestConfig } from "../sandbox/pytest.ts";
+import { createPytestExecutor, type PytestConfig, pytestFileVersions } from "../sandbox/pytest.ts";
 import { createTaskPytestEvidence, type PytestSnapshot } from "../sandbox/task-evidence.ts";
-import { publicPytestDiagnostic, samePytestSnapshot, type DelegatedTask, type TestReport } from "./protocol.ts";
+import { type FrozenTestSuite, gradeFrozenSuite, verifyFrozenSuite } from "./frozen-suite.ts";
+import { type DelegatedTask, publicPytestDiagnostic, samePytestSnapshot, type TestReport } from "./protocol.ts";
+
 export { samePytestSnapshot } from "./protocol.ts";
 
 export const pytestPassed = (receipt: TestReport["receipt"]): boolean =>
@@ -14,7 +15,14 @@ export function createTestExecution(
 	frozen: false | { suite: FrozenTestSuite; taskId: string } = false,
 ) {
 	const fullSuite = frozen !== false;
-	const pytest = createPytestExecutor(sandbox, policy, false, fullSuite, fullSuite);
+	const pytest = createPytestExecutor(
+		sandbox,
+		policy,
+		false,
+		fullSuite,
+		fullSuite,
+		frozen ? frozen.suite.files.filter((f) => f.source === "generated").map((f) => f.path) : [],
+	);
 	const evidence = createTaskPytestEvidence(sandbox, policy, () => true);
 	return {
 		async run(
@@ -64,7 +72,11 @@ export function createTestExecution(
 					executedTarget: receipt.target,
 					receipt,
 					...(receipt.status === "failed" && {
-						diagnostic: publicPytestDiagnostic(outcome.diagnostic, fullSuite ? policy.tests : [target], frozen ? frozen.suite.files : []),
+						diagnostic: publicPytestDiagnostic(
+							outcome.diagnostic,
+							fullSuite ? policy.tests : [target],
+							frozen ? frozen.suite.files : [],
+						),
 					}),
 					output: Buffer.from(outcome.output).subarray(0, 768).toString("utf8"),
 					outputTruncated: outcome.truncated || Buffer.byteLength(outcome.output) > 768,

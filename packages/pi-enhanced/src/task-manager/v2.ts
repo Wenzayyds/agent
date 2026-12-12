@@ -1,16 +1,17 @@
 import { createHash, randomUUID } from "node:crypto";
 import { type Static, Type } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { MAX_PYTEST_RUNS } from "../sandbox/pytest.ts";
 import type { TaskSnapshot, TaskStepInput } from "./contracts.ts";
 import { TaskError } from "./errors.ts";
-import { dependenciesComplete, normalizePlan } from "./plan.ts";
-import { observeWorkspace } from "./recovery.ts";
+import { dependenciesComplete, normalizePlan, validateDag } from "./plan.ts";
+import { createCheckpoint, observeWorkspace } from "./recovery.ts";
 import { advanceTestedStep, reviewEvidence } from "./reflection.ts";
 import type { TaskRuntime } from "./runtime.ts";
 import type { TaskService } from "./service.ts";
 
+import { announcePlan, MAX_REPLANS, taskText } from "./view.ts";
 export const TASK_V2_TOOL = "enhanced_task_plan_update";
-const MAX_REPLANS = 2;
 const STALL_THRESHOLD = 3;
 const MAX_UPDATES = 32;
 const MAX_STEPS = 12;
@@ -22,6 +23,11 @@ const stepSchema = Type.Object(
 		id,
 		title: text,
 		expectedOutcome: text,
+		verification: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("pytest")])),
+		testSource: Type.Optional(
+			Type.Union([Type.Literal("auto"), Type.Literal("existing"), Type.Literal("generated")]),
+		),
+		timing: Type.Optional(Type.Union([Type.Literal("before"), Type.Literal("after")])),
 		pytestTarget: Type.Optional(Type.String({ minLength: 1, maxLength: 240 })),
 		dependsOn: Type.Optional(Type.Array(id, { maxItems: MAX_STEPS })),
 	},
@@ -41,12 +47,27 @@ const schema = Type.Union([
 		{ additionalProperties: false },
 	),
 	Type.Object(
-		{ action: Type.Literal("replan"), taskId: id, revision: Type.Integer({ minimum: 1 }), steps: stepsSchema },
+		{
+			action: Type.Literal("replan"),
+			taskId: id,
+			revision: Type.Integer({ minimum: 1 }),
+			planRevision: Type.Integer({ minimum: 1 }),
+			blockedStepId: id,
+			reason: text,
+			steps: stepsSchema,
+		},
 		{ additionalProperties: false },
 	),
 ]);
 type Input = Static<typeof schema>;
-type Owner = { session: string; reply: string; branch: readonly string[] };
+type Owner = {
+	productTaskId?: string;
+	session: string;
+	reply: string;
+	branch: readonly string[];
+	guard?: (snapshot: TaskSnapshot, addedChecks?: number) => void;
+	checkpoint?: (snapshot: TaskSnapshot) => void;
+};
 const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
 function prepareSteps(
@@ -61,6 +82,11 @@ function prepareSteps(
 	const source = service.pytestSource?.();
 	return steps.map((step) => {
 		const target = step.pytestTarget;
+		if (
+			(target && step.verification === "none") ||
+			(step.verification !== "pytest" && (step.timing || step.testSource))
+		)
+			throw Error("TASK_V2_RULE_CONFLICT");
 		const current = target && source?.targets?.includes(target) ? source.current(target) : undefined;
 		if (target && !current) throw new Error("TASK_V2_PYTEST_TARGET_UNAVAILABLE");
 		return {
@@ -70,7 +96,17 @@ function prepareSteps(
 			dependsOn: (step.dependsOn ?? []).map((dep) => ids.get(dep) ?? dep),
 			...(target && current
 				? { validation: { kind: "pytest" as const, target, expectedSha256: current.testHash } }
-				: {}),
+				: step.verification === "none"
+					? { validation: { kind: "none" as const } }
+					: step.verification === "pytest"
+						? {
+								validation: {
+									kind: "prepare_pytest" as const,
+									source: step.testSource ?? "auto",
+									timing: step.timing ?? "before",
+								},
+							}
+						: {}),
 		};
 	});
 }
@@ -86,15 +122,18 @@ export function progressLedger(service: TaskService, snapshot: TaskSnapshot) {
 	const tail = recent.slice(-STALL_THRESHOLD);
 	const knownStall =
 		latest &&
+		latest.sessionId === events.find((e) => e.type === "v2_create")?.data.session &&
+		latest.stepId === snapshot.steps.find((s) => s.status === "running")?.stepId &&
 		tail.length === STALL_THRESHOLD &&
 		tail.every(
 			(attempt) =>
-				(attempt.state === "failed" ||
-					(attempt.state === "succeeded" &&
-						attempt.riskClass === "read_only" &&
-						typeof attempt.resultDigest === "string" &&
-						/^[a-f0-9]{64}$/u.test(attempt.resultDigest) &&
-						attempt.resultDigest === latest.resultDigest)) &&
+				attempt.stepId === latest.stepId &&
+				attempt.sessionId === latest.sessionId &&
+				attempt.riskClass === "read_only" &&
+				attempt.state === "succeeded" &&
+				typeof attempt.resultDigest === "string" &&
+				/^[a-f0-9]{64}$/u.test(attempt.resultDigest) &&
+				attempt.resultDigest === latest.resultDigest &&
 				attempt.toolName === latest.toolName &&
 				attempt.inputDigest === latest.inputDigest,
 		);
@@ -116,7 +155,7 @@ export function progressLedger(service: TaskService, snapshot: TaskSnapshot) {
 	const state =
 		unknown || invalidCheckpoint || (reason && replans.length >= MAX_REPLANS)
 			? "blocked"
-			: reason
+			: knownStall
 				? "replan_requested"
 				: "observing";
 	let workspaceChanged: boolean | "unknown" = "unknown";
@@ -166,7 +205,7 @@ export function progressLedger(service: TaskService, snapshot: TaskSnapshot) {
 		workspaceChanged,
 		trackedChanges,
 		stallCount: knownStall ? tail.length : 0,
-		planUpdates: events.length,
+		planUpdates: events.filter((e) => ["v2_create", "v2_advance", "v2_replan"].includes(e.type)).length,
 		replans: replans.length,
 		attemptCount: attempts.length,
 		revision: snapshot.task.revision,
@@ -197,87 +236,190 @@ export function updateModelPlan(service: TaskService, owner: Owner, input: Input
 	const anchor = owner.branch.at(-1) ?? null;
 	const data: Record<string, unknown> = { session: owner.session, anchor, confidence: "model_proposed" };
 	const type = input.action === "create" ? "v2_create" : input.action === "replan" ? "v2_replan" : "v2_advance";
-	const result = service.provider.mutateModelPlan(source, type, data, () => {
-		if (input.action === "create") {
-			const draft = service.create(input.goal, prepareSteps(service, input.steps), owner.session, anchor);
-			const queued = service.transitionTask(draft.task.taskId, draft.task.revision, "queued", source);
-			const running = service.transitionTask(queued.task.taskId, queued.task.revision, "running", source);
-			const first = running.steps.find((s) => s.dependsOn.length === 0)!;
-			return service.transitionStep(running.task.taskId, first.stepId, first.revision, "running", source);
-		}
-		const current = service.get(input.taskId);
-		if (
-			!current ||
-			!ownsModelPlan(service, input.taskId, owner.session, owner.branch) ||
-			current.task.revision !== input.revision
-		)
-			throw new Error("TASK_V2_SCOPE_OR_REVISION_INVALID");
-		const progress = progressLedger(service, current);
-		if (current.task.status !== "running" || progress.planUpdates >= MAX_UPDATES || progress.state === "blocked")
-			throw new Error("TASK_V2_RECONCILIATION_OR_LIMIT");
-		if (input.action === "replan") {
-			if (progress.state !== "replan_requested") throw new Error("TASK_V2_REPLAN_NOT_REQUESTED");
-			const previous = current.steps.map((s) => ({ ...s }));
-			const appended = prepareSteps(
-				service,
-				input.steps,
-				previous.map((s) => s.stepId),
-			);
-			const combined = normalizePlan(
-				input.taskId,
-				[...previous, ...appended],
-				Math.min(MAX_STEPS, service.maximumSteps),
-			);
-			data.attemptCount = progress.attemptCount;
-			data.reason = progress.reason;
-			const revised = service.provider.appendModelSteps(
-				input.taskId,
-				input.revision,
-				combined.slice(previous.length),
-			);
-			// A newly proposed independent recovery step becomes the active observation target.
-			const next = revised.steps.slice(previous.length).find((s) => dependenciesComplete(s, revised.steps));
-			if (!next) throw new Error("TASK_V2_REPLAN_NO_READY_STEP");
-			const running = revised.steps.find((s) => s.status === "running");
-			if (revised.steps.some((s) => s.status === "verifying")) throw new Error("TASK_V2_WAITING_FOR_EVIDENCE");
-			if (running) service.transitionStep(input.taskId, running.stepId, running.revision, "blocked", source);
-			return service.transitionStep(input.taskId, next.stepId, next.revision, "running", source);
-		}
-		const step = current.steps.find((s) => s.stepId === input.stepId);
-		if (!step) throw new Error("TASK_V2_STEP_INVALID");
-		data.stepId = step.stepId;
-		data.proposedStatus = input.status;
-		if (
-			input.status === "running" &&
-			current.steps.some((s) => s.stepId !== step.stepId && (s.status === "running" || s.status === "verifying"))
-		)
-			throw new Error("TASK_V2_ACTIVE_STEP_EXISTS");
-		if (input.status === "completed" && step.status === "running") {
-			service.addEvidence({
-				taskId: input.taskId,
-				stepId: step.stepId,
-				kind: "model_plan_proposal",
-				sourceRef: source,
-				outcome: "unknown",
-				confidenceClass: "model_claim",
-				digestSource: digest([step.stepId, input.status]),
-			});
-			return service.transitionStep(input.taskId, step.stepId, step.revision, "verifying", source);
-		}
-		if (input.status === "running" && step.status === "blocked") {
-			const reset = service.transitionStep(input.taskId, step.stepId, step.revision, "pending", source);
-			const pending = reset.steps.find((value) => value.stepId === step.stepId)!;
-			return service.transitionStep(input.taskId, step.stepId, pending.revision, "running", source);
-		}
-		return service.transitionStep(input.taskId, step.stepId, step.revision, input.status, source);
-	});
-	const active = result.steps.find((step) => step.status === "running" || step.status === "verifying");
-	if (active) service.bind(result.task.taskId, active.stepId, owner.session, anchor);
-	else service.unbind();
+	const result = service.provider.mutateModelPlan(
+		source,
+		type,
+		data,
+		() => {
+			if (input.action === "create") {
+				if (
+					owner.productTaskId &&
+					(input.steps.at(-1)?.verification !== "pytest" ||
+						input.steps.some(
+							(s, i) =>
+								s.pytestTarget ||
+								!s.verification ||
+								s.dependsOn?.some((dep) => !input.steps.slice(0, i).some((x) => x.id === dep)),
+						))
+				)
+					throw Error("TASK_V2_PRODUCT_REQUIRES_PYTEST");
+				// Each mandatory step needs one run. The last also rechecks all earlier suites.
+				const checks = input.steps.filter((s) => s.verification === "pytest").length;
+				if (owner.productTaskId && 2 * checks - 1 > MAX_PYTEST_RUNS)
+					throw Error(
+						"TASK_V2_TEST_BUDGET: group related checks into fewer pytest steps, including final regression.",
+					);
+				const prepared = prepareSteps(service, input.steps);
+				const draft = owner.productTaskId
+					? service.replacePlan(owner.productTaskId, 1, prepared)
+					: service.create(input.goal, prepared, owner.session, anchor);
+				const queued = service.transitionTask(draft.task.taskId, draft.task.revision, "queued", source);
+				const running = service.transitionTask(queued.task.taskId, queued.task.revision, "running", source);
+				const first = running.steps.find((s) => s.dependsOn.length === 0)!;
+				return service.transitionStep(running.task.taskId, first.stepId, first.revision, "running", source);
+			}
+			const current = service.get(input.taskId);
+			if (
+				!current ||
+				!ownsModelPlan(service, input.taskId, owner.session, owner.branch) ||
+				current.task.revision !== input.revision
+			)
+				throw new Error("TASK_V2_SCOPE_OR_REVISION_INVALID");
+			const progress = progressLedger(service, current);
+			if (current.task.status !== "running" || progress.planUpdates >= MAX_UPDATES || progress.state === "blocked")
+				throw new Error("TASK_V2_RECONCILIATION_OR_LIMIT");
+			if (input.action === "replan") {
+				if (progress.state !== "replan_requested" || progress.reason !== "repeated_operation")
+					throw Error("TASK_V2_REPLAN_NOT_REQUESTED");
+				const target = current.steps.find((s) => s.stepId === input.blockedStepId);
+				const binding = service.activeBinding;
+				if (
+					!target ||
+					target.status !== "running" ||
+					!dependenciesComplete(target, current.steps) ||
+					current.steps.some((s) => s.stepId !== target.stepId && ["running", "verifying"].includes(s.status)) ||
+					input.planRevision !== current.task.planRevision ||
+					binding?.taskId !== input.taskId ||
+					binding.stepId !== target.stepId ||
+					binding.sessionId !== owner.session ||
+					(binding.branchLeafId && !owner.branch.includes(binding.branchLeafId)) ||
+					!input.reason?.trim() ||
+					input.reason.length > 480 ||
+					!service.provider.verifyConsistency(input.taskId)
+				)
+					throw Error("TASK_V2_REPLAN_STALE");
+				if (owner.productTaskId) {
+					if (
+						owner.productTaskId !== input.taskId ||
+						!owner.guard ||
+						input.steps.some((s) => !s.verification || s.pytestTarget)
+					)
+						throw Error("TASK_V2_PRODUCT_PLAN_LOCKED");
+					owner.guard(current, input.steps.filter((s) => s.verification === "pytest").length);
+				}
+				const existing = current.steps.map((s) => s.stepId);
+				const appended = prepareSteps(service, input.steps, existing).map((s) => ({
+					...s,
+					dependsOn: [...new Set([...target.dependsOn, ...(s.dependsOn ?? [])])],
+				}));
+				// Normalize only the new rows. The original rules, ordinals and revisions stay intact.
+				const added = normalizePlan(
+					input.taskId,
+					appended,
+					Math.min(MAX_STEPS, service.maximumSteps),
+					current.steps,
+				);
+				const ids = added.map((s) => s.stepId);
+				validateDag([
+					...current.steps.map((s) => (s === target ? { ...s, dependsOn: [...s.dependsOn, ...ids] } : s)),
+					...added,
+				]);
+				if (
+					added.some((s) =>
+						s.dependsOn.some(
+							(dep) =>
+								existing.includes(dep) &&
+								!current.steps.some((old) => old.stepId === dep && old.status === "completed"),
+						),
+					)
+				)
+					throw Error("TASK_V2_REPLAN_UNAVAILABLE_DEPENDENCY");
+				const next = added.find((s) => dependenciesComplete(s, current.steps));
+				if (!next) throw Error("TASK_V2_REPLAN_NO_READY_STEP");
+				Object.assign(data, {
+					attemptCount: progress.attemptCount,
+					trigger: progress.reason,
+					reason: input.reason.trim(),
+					attemptIds: service.provider
+						.getAttempts(input.taskId)
+						.slice(-STALL_THRESHOLD)
+						.map((a) => a.attemptId),
+					blockedStepId: target.stepId,
+					blockedRevision: target.revision + 1,
+					addedDependencies: ids,
+					oldPlanRevision: input.planRevision,
+					planRevision: input.planRevision + 1,
+				});
+				service.provider.insertRecovery(current, target, added);
+				return service.transitionStep(input.taskId, next.stepId, next.revision, "running", source);
+			}
+			const step = current.steps.find((s) => s.stepId === input.stepId);
+			if (!step) throw new Error("TASK_V2_STEP_INVALID");
+			if (owner.productTaskId && step.validation?.kind !== "none" && input.status === "completed")
+				throw Error("TASK_V2_HOST_VERIFICATION_REQUIRED");
+			data.stepId = step.stepId;
+			data.proposedStatus = input.status;
+			if (
+				input.status === "running" &&
+				current.steps.some((s) => s.stepId !== step.stepId && (s.status === "running" || s.status === "verifying"))
+			)
+				throw new Error("TASK_V2_ACTIVE_STEP_EXISTS");
+			if (input.status === "completed" && step.status === "running") {
+				service.addEvidence({
+					taskId: input.taskId,
+					stepId: step.stepId,
+					kind: "model_plan_proposal",
+					sourceRef: source,
+					outcome: "unknown",
+					confidenceClass: "model_claim",
+					digestSource: digest([step.stepId, input.status]),
+				});
+				if (step.validation?.kind === "prepare_pytest") throw Error("TASK_V2_PREPARE_TESTS_REQUIRED");
+				const checked = service.transitionStep(input.taskId, step.stepId, step.revision, "verifying", source);
+				if (step.validation?.kind !== "none") return checked;
+				const completed = service.transitionStep(
+					input.taskId,
+					step.stepId,
+					checked.steps[step.ordinal]!.revision,
+					"completed",
+					source,
+				);
+				if (completed.steps.some((s) => s.status === "blocked")) owner.guard?.(completed);
+				const resumed = service.continuePlan(completed, source);
+				if (resumed !== completed) return resumed;
+				if (!completed.steps.every((s) => s.validation?.kind === "none" && s.status === "completed"))
+					return completed;
+				const final = service.transitionTask(input.taskId, completed.task.revision, "verifying", source);
+				return service.transitionTask(input.taskId, final.task.revision, "completed", source);
+			}
+			if (input.status === "running" && step.status === "blocked") {
+				if (
+					service.provider
+						.modelPlanEvents(input.taskId)
+						.some(
+							(e) =>
+								e.type === "v2_replan" &&
+								e.data.blockedStepId === step.stepId &&
+								e.data.blockedRevision === step.revision,
+						)
+				)
+					throw Error("TASK_V2_WAITING_FOR_RECOVERY");
+				const reset = service.transitionStep(input.taskId, step.stepId, step.revision, "pending", source);
+				const pending = reset.steps.find((value) => value.stepId === step.stepId)!;
+				return service.transitionStep(input.taskId, step.stepId, pending.revision, "running", source);
+			}
+			const updated = service.transitionStep(input.taskId, step.stepId, step.revision, input.status, source);
+			return input.status === "completed" && updated.steps.some((s) => s.status === "blocked")
+				? service.continuePlan(updated, source)
+				: updated;
+		},
+		input.action === "create" ? undefined : owner.checkpoint,
+	);
+	service.bindPlan(result, owner.session, anchor);
 	return result;
 }
 
-function nextStepMessage(snapshot: TaskSnapshot): string {
+function nextStepMessage(snapshot: TaskSnapshot, product = false): string {
 	const active = snapshot.steps.find((step) => step.status === "running" || step.status === "verifying");
 	const position = JSON.stringify({
 		taskId: snapshot.task.taskId,
@@ -287,13 +429,39 @@ function nextStepMessage(snapshot: TaskSnapshot): string {
 	const next =
 		active?.validation?.kind === "pytest"
 			? "Continue the active step in the ordinary tool loop. Run run_tests with " +
-				JSON.stringify({ targets: [active.validation.target] }) +
+				JSON.stringify(product ? {} : { targets: [active.validation.target] }) +
 				" against the finished code. The host advances this step. Do not send another plan update."
 			: "Use the current step states and revision for further work.";
 	return "Current plan: " + position + ". " + next;
 }
 
-export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime | undefined, planReflection = true) {
+export function registerTaskV2(
+	pi: ExtensionAPI,
+	getRuntime: () => TaskRuntime | undefined,
+	planReflection = true,
+	product?: {
+		onProgress?: (message: string) => void;
+		taskId: string;
+		files: readonly string[];
+		guard: NonNullable<Owner["guard"]>;
+	},
+) {
+	const productTaskId = product?.taskId;
+	const display = (ctx: ExtensionContext) =>
+		product?.onProgress ?? (ctx.hasUI ? (message: string) => ctx.ui.notify(message, "info") : undefined);
+	function recordBoundary(service: TaskService, ctx: ExtensionContext) {
+		if (!product) return;
+		return (snapshot: TaskSnapshot) => {
+			if (snapshot.steps.some((s) => s.status === "running"))
+				createCheckpoint(
+					service.provider,
+					snapshot,
+					ctx.sessionManager.getSessionId(),
+					ctx.sessionManager.getLeafId(),
+					product.files,
+				);
+		};
+	}
 	let reply: { session: string; leaf: string; toolId: string } | undefined;
 	let run: { session: string; taskId?: string; reviewing: boolean } | undefined;
 	let sentRevision = "";
@@ -334,17 +502,46 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 			!pi.getActiveTools().includes(TASK_V2_TOOL)
 		)
 			return;
-		run = { session: ctx.sessionManager.getSessionId(), reviewing: false };
+		const session = ctx.sessionManager.getSessionId();
+		if (!session) return;
+		const binding = runtime.service?.activeBinding;
+		run = {
+			session,
+			reviewing: false,
+			...(productTaskId &&
+				binding?.sessionId === session &&
+				runtime.service &&
+				ownsModelPlan(
+					runtime.service,
+					binding.taskId,
+					session,
+					ctx.sessionManager.getBranch().map((e) => e.id),
+				) && { taskId: binding.taskId }),
+		};
 		const targets = runtime.service?.pytestSource?.()?.targets ?? [];
-		if (targets.length === 0 || !pi.getActiveTools().includes("run_tests")) return;
 		return {
 			systemPrompt: [
 				event.systemPrompt,
-				"For a complex repair with multiple requirements, first create a short global plan with enhanced_task_plan_update. Simple requests need no plan.",
-				"Plan independently verifiable outcomes. For each testable outcome choose a matching pytestTarget. Use ordinary tools to implement it and run its specific target. The host alone advances tested steps; never send an advance call for them. One pytest invocation is attributed to the active step.",
-				"Approved pytest targets: " +
-					JSON.stringify(targets) +
-					". When execution is finished, the host will request one final review.",
+				productTaskId
+					? run.taskId
+						? "Resume the active plan. Do not create another plan."
+						: "First call enhanced_task_plan_update with change.action=create, even for a simple task. Wait for the plan before run_tests or edit. Use testSource=auto so the host discovers or generates tests. Do not specify pytestTarget. Bug reproduction, repair and verification belong in the same pytest step with timing=before. For a new module use timing=after."
+					: "For complex work first create a short plan with enhanced_task_plan_update. Simple requests need no plan.",
+				"Use verification=none only for read-only analysis or design. Advance these steps with status completed. Progress is not independent verification.",
+				"For Python behavior use verification=pytest. Never claim a missing, blocked or stale check passed.",
+				...(productTaskId
+					? [
+							"Group related checks into at most " +
+								Math.floor((MAX_PYTEST_RUNS + 1) / 2) +
+								" pytest steps to reserve final regression runs.",
+						]
+					: []),
+				...(!productTaskId && targets.length && pi.getActiveTools().includes("run_tests")
+					? [
+							"Choose a matching pytestTarget and use run_tests for the active step. The host advances tested steps. Approved pytest targets: " +
+								JSON.stringify(targets),
+						]
+					: []),
 			].join("\n"),
 		};
 	});
@@ -383,11 +580,23 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 		let advanced: TaskSnapshot | undefined;
 		if (binding?.taskId === run.taskId && binding.sessionId === run.session && result) {
 			try {
-				advanced = advanceTestedStep(service, binding, result.toolCallId);
+				advanced = advanceTestedStep(
+					service,
+					binding,
+					result.toolCallId,
+					product && {
+						check: product.guard,
+						checkpoint: recordBoundary(service, ctx),
+					},
+				);
 			} catch (error) {
-				ctx.ui.notify(error instanceof Error ? error.message : "Task step verification failed", "warning");
+				ctx.ui.notify(
+					error instanceof Error ? taskText(error.message) : "Task step verification failed",
+					"warning",
+				);
 			}
 		}
+		if (advanced) announcePlan(display(ctx), advanced);
 		snapshot = advanced ?? snapshot;
 		if (!snapshot.steps.every((s) => s.status === "completed") && event.message.stopReason !== "stop") {
 			if (advanced?.steps.some((s) => s.status === "running"))
@@ -396,7 +605,7 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 						{
 							type: "custom_message",
 							customType: "enhanced-task-step",
-							content: nextStepMessage(advanced),
+							content: nextStepMessage(advanced, !!productTaskId),
 							display: true,
 						},
 					],
@@ -416,7 +625,9 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 					details: { taskId: run.taskId, ...evidence },
 					content: [
 						"Final review. Use the original user request, recorded plan, actual edits and pytest results already in this conversation.",
-						"Give the user a final answer in their language. Compare each requirement with the concrete change and observed tests. Identify omissions, stale or missing checks and remaining limitations. Distinguish observed passes from untested inferences. Do not call tools.",
+						productTaskId
+							? "Answer in the user's language in at most three short sentences. State the change, observed test counts and any missing, stale or blocked requirements. No code, tables, speculation or tool calls."
+							: "Give the user a final answer in their language. Compare each requirement with the concrete change and observed tests. Identify omissions, stale or missing checks and remaining limitations. Distinguish observed passes from untested inferences. Do not call tools.",
 						"Host evidence (step ordinals start at zero): " + JSON.stringify(evidence),
 					].join("\n"),
 				},
@@ -439,6 +650,10 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 				content: JSON.stringify({
 					taskId: binding.taskId,
 					...progress,
+					...(progress.state === "replan_requested" && {
+						instruction:
+							"If an unmet prerequisite is confirmed, replan using the current taskId, revision, planRevision, blockedStepId=currentStepId, reason and prerequisite steps. Preserve the original goal.",
+					}),
 				}),
 				display: false,
 				details: {
@@ -461,8 +676,9 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 			name: TASK_V2_TOOL,
 			label: "Maintain task plan",
 			exposure: runtime ? "direct" : "hidden",
-			description:
-				"For complex work, create or advance a scoped task plan. Skip simple tasks. One update per assistant reply. Completion requires independent evidence. Replan only when progress requests it.",
+			description: productTaskId
+				? "A plan is required before run_tests or edit. Create it once unless resuming. One update per assistant reply. Use verification=pytest for implementation. The host advances tested steps."
+				: "For complex work, create or advance a scoped task plan. Skip simple tasks. One update per assistant reply. Use verification=none only for read-only steps; code requires host evidence. Replan only when progress requests it.",
 			parameters: Type.Object({ change: schema }, { additionalProperties: false }),
 			execute: async (toolId, input, _signal, _update, ctx: ExtensionContext) => {
 				const service = available()?.service;
@@ -480,6 +696,8 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 				reply = undefined;
 				if (run?.taskId && input.change.action === "create") throw new Error("TASK_V2_PLAN_ALREADY_ACTIVE");
 				const change = input.change;
+				if (productTaskId && change.action !== "create" && change.taskId !== productTaskId)
+					throw Error("TASK_V2_PRODUCT_PLAN_LOCKED");
 				// Reject a stale write, but give its owner a way forward without guessing revisions.
 				if (
 					change.action !== "create" &&
@@ -488,9 +706,21 @@ export function registerTaskV2(pi: ExtensionAPI, getRuntime: () => TaskRuntime |
 				) {
 					const current = service.get(change.taskId);
 					if (current && current.task.revision !== change.revision)
-						throw new Error("TASK_V2_SCOPE_OR_REVISION_INVALID. " + nextStepMessage(current));
+						throw new Error("TASK_V2_SCOPE_OR_REVISION_INVALID. " + nextStepMessage(current, !!productTaskId));
 				}
-				const snapshot = updateModelPlan(service, { session, reply: entry, branch }, change);
+				const snapshot = updateModelPlan(
+					service,
+					{
+						session,
+						reply: entry,
+						branch,
+						productTaskId,
+						guard: product?.guard,
+						checkpoint: recordBoundary(service, ctx),
+					},
+					change,
+				);
+				announcePlan(display(ctx), snapshot, change.action === "replan");
 				if (run?.session === session) run.taskId = snapshot.task.taskId;
 				const progress = progressLedger(service, snapshot);
 				return {

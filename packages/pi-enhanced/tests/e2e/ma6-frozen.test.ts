@@ -40,21 +40,7 @@ const auth = {
 	token: "ma6_dummy_loopback_fixture_token_only_021",
 };
 const filename = "rates.py";
-const draft = {
-	kind: "draft",
-	draft: {
-		criteria: [{ id: "double", text: "Twice the input is returned." }],
-		cases: [
-			{
-				id: "positive",
-				criterionId: "double",
-				module: "rates",
-				call: "double",
-				args: [3],
-				expected: 6,
-			},
-		],
-	},
+const draft = {kind:"generated",source:"from rates import double\ndef test_positive(): assert double(3)==6\n"
 };
 
 describe.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))(

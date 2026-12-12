@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { BudgetGatewayPricing, BudgetGatewayStatus } from "../../benchmarks/real-agent/budget-gateway.ts";
+import type { BudgetGatewayPricing, BudgetGatewayStatus } from "../shared/budget-gateway.ts";
 
 const channel = "pi-enhanced:ccr-repair-budget";
 type Stage = "beforeEdit" | "afterEdit";

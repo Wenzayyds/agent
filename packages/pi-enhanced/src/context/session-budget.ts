@@ -2,14 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-	type BudgetGatewayModel,
-	type RunningBudgetGateway,
-	startBudgetGateway,
-} from "../../benchmarks/real-agent/budget-gateway.ts";
 import { assessRepairBudget, registerRepairBudget } from "../ccr/repair-budget.ts";
-import { storedBudgetSnapshot } from "../../benchmarks/real-agent/budget-persistence.ts";
 import { createProjectScope } from "../memory/project-scope.ts";
+import { type BudgetGatewayModel, type RunningBudgetGateway, startBudgetGateway } from "../shared/budget-gateway.ts";
+import { storedBudgetSnapshot } from "../shared/budget-persistence.ts";
 import { loadTaskBudget } from "../shared/config.ts";
 import { TASK_TOKEN_TIERS, type TaskBudgetTier, taskBudgetTier } from "../shared/task-budget.ts";
 import { currentScopedTaskReader } from "../task-manager/reader.ts";
@@ -246,13 +242,14 @@ export function installSessionBudget(
 			(base === host.baseUrl || (!ccr && base === host.baseUrl + "/v1"))
 		);
 	};
-	if (ccr) registerRepairBudget(pi, ({ctx, model, verificationMs, stage}) => {
-		const profile = ccr.host.models.find(item => item.modelId === model);
-		if (!profile || !covered(ctx.model)) return {allowed:false, reason:"budget_unavailable"};
-		const record = snapshot(scope(ctx).id);
-		if (!record) return {allowed:false, reason:"budget_unavailable"};
-		return assessRepairBudget(record.status, record.deadlineAt, profile.pricing, verificationMs, stage);
-	});
+	if (ccr)
+		registerRepairBudget(pi, ({ ctx, model, verificationMs, stage }) => {
+			const profile = ccr.host.models.find((item) => item.modelId === model);
+			if (!profile || !covered(ctx.model)) return { allowed: false, reason: "budget_unavailable" };
+			const record = snapshot(scope(ctx).id);
+			if (!record) return { allowed: false, reason: "budget_unavailable" };
+			return assessRepairBudget(record.status, record.deadlineAt, profile.pricing, verificationMs, stage);
+		});
 	registerSessionEvidenceBudget(pi.events, async (ctx, model, configuredEndpoint, check) => {
 		// A local inference configuration must not implicitly authorize a remote provider.
 		if (configuredEndpoint !== "session" && new URL(configuredEndpoint).origin !== new URL(host.baseUrl).origin)
@@ -260,15 +257,22 @@ export function installSessionBudget(
 		const destination = scope(ctx);
 		const sessionId = ctx.sessionManager.getSessionId();
 		const validate = (id: string) => {
-			if (id !== model || !manages(model) || !covered(ctx.model) || !ctx.isProjectTrusted() ||
-				ctx.sessionManager.getSessionId() !== sessionId || scope(ctx).id !== destination.id)
+			if (
+				id !== model ||
+				!manages(model) ||
+				!covered(ctx.model) ||
+				!ctx.isProjectTrusted() ||
+				ctx.sessionManager.getSessionId() !== sessionId ||
+				scope(ctx).id !== destination.id
+			)
 				throw new Error("GATEWAY_EVIDENCE_SCOPE_CHANGED");
 			check();
 		};
 		validate(model);
 		const gateway = await getGateway(ctx, destination);
 		validate(model);
-		if (active?.gateway !== gateway || gateway.status().state !== "ready") throw new Error("GATEWAY_EVIDENCE_UNAVAILABLE");
+		if (active?.gateway !== gateway || gateway.status().state !== "ready")
+			throw new Error("GATEWAY_EVIDENCE_UNAVAILABLE");
 		const permit = randomUUID();
 		permits.set(permit, { check: validate, retryableUndelivered: false });
 		return {
@@ -280,7 +284,9 @@ export function installSessionBudget(
 					disableThinking: model === "deepseek-flash" || model === "DeepSeek/deepseek-flash",
 				},
 			},
-			release: () => { permits.delete(permit); },
+			release: () => {
+				permits.delete(permit);
+			},
 		};
 	});
 	const report = (ctx: ExtensionContext) => {

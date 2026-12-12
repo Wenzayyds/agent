@@ -110,6 +110,12 @@ export function createTaskPytestEvidence(config: SandboxConfig, policy: PytestCo
 	};
 }
 
+export function registerLivePytestSource(events: Events, source: TaskPytestSource, active: () => boolean) {
+	return events.on(channel, (reply) => {
+		if (active() && typeof reply === "function") reply(source);
+	});
+}
+
 export function registerTaskPytestSource(
 	events: Events,
 	config: SandboxConfig,
@@ -118,9 +124,7 @@ export function registerTaskPytestSource(
 ) {
 	const evidenceSource = createTaskPytestEvidence(config, policy, active);
 	return {
-		close: events.on(channel, (reply) => {
-			if (active() && typeof reply === "function") reply(evidenceSource.source);
-		}),
+		close: registerLivePytestSource(events, evidenceSource.source, active),
 		begin(id: string, usedDefaultTargets: boolean) {
 			const sinks: PytestAttempt[] = [];
 			events.emit(attemptChannel, (open: OpenAttempt) => {
