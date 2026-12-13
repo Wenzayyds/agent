@@ -10,7 +10,7 @@ import {
 	SANDBOX_CONTAINER_OWNER_LABEL,
 	type SandboxConfig,
 } from "./config.ts";
-import { generatedSourceCheck, pytestAssertionCheck } from "./pytest-quality.ts";
+import { generatedSourceCheck, MAX_GENERATED_CASES, pytestAssertionCheck } from "./pytest-quality.ts";
 import { allowedPath, readSnapshotFile } from "./snapshot-file.ts";
 
 export const MAX_PYTEST_RUNS = 3;
@@ -127,10 +127,13 @@ class Calls:
     assertions = 0
     diagnostic = ''
     def pytest_exception_interact(self, node, call, report):
-        if getattr(report, 'when', None) == 'call' and report.failed and call.excinfo.errisinstance(AssertionError):
+        if getattr(report, 'when', None) != 'call' or not report.failed:
+            return
+        test_path = report.nodeid.split('::', 1)[0]
+        if call.excinfo.errisinstance(AssertionError) or (
+                test_path in generated and missing_expected_exception(node, call.excinfo)):
             self.assertions += 1
             crash = getattr(report.longrepr, 'reprcrash', None)
-            test_path = report.nodeid.split('::', 1)[0]
             if (self.complete and self.signatures.get(report.nodeid) and crash
                     and str(crash.path) in (test_path, '/workspace/' + test_path)):
                 # The host hashes the test file. Its assertion site is stable across actual values.
@@ -187,8 +190,14 @@ if ${checkAssertions ? "True" : "False"}:
             self.nodes = [i.nodeid for i in session.items]
     collection = Collection()
     status = pytest.main(["--collect-only", *args],plugins=[collection])
-    if status or not collection.nodes or len(collection.nodes)>128 or any(
-            not 1<=sum(n.startswith(p+"::") for n in collection.nodes)<=32 for p in generated):
+    for path in generated:
+        count = sum(n.startswith(path+"::") for n in collection.nodes)
+        if count > ${MAX_GENERATED_CASES}:
+            print("GENERATED_CASE_LIMIT", count)
+            raise SystemExit(2)
+        if not count:
+            raise SystemExit(2)
+    if status or not collection.nodes or len(collection.nodes)>128:
         raise SystemExit(2)
 code = pytest.main(args, plugins=[calls])
 if ${checkAssertions ? "True" : "False"} and calls.collected != collection.nodes:

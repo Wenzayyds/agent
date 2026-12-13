@@ -21,6 +21,8 @@ it
 		"cli-feature",
 		"cli-replan",
 		"cli-retry",
+		"cli-review-budget",
+		"cli-review-overflow",
 		"replan-crash",
 		"replan-fail",
 		"replan-budget",
@@ -29,6 +31,7 @@ it
 		"replan-switch",
 		"direct",
 		"revision",
+		"case-limit",
 		"supplement",
 		"partial",
 		"missing-write",
@@ -57,7 +60,8 @@ it
 		const cli = mode.startsWith("cli");
 		const feature = mode === "feature" || mode === "cli-feature";
 		const replan = mode.includes("replan");
-		const retry = mode === "cli-retry" || mode === "unknown-write";
+		const longReview = mode === "cli-review-budget" || mode === "cli-review-overflow";
+		const retry = mode === "cli-retry" || mode === "unknown-write" || longReview;
 		mkdirSync(agentDir);
 		writeFileSync(
 			join(agentDir, "pi-enhanced.json"),
@@ -65,7 +69,7 @@ it
 				modules: { "task-manager": { mode: "v2", modelPlanTool: true } },
 				budget: {
 					tier: cli && !replan && !retry ? "standard" : "premium",
-					maxRequests: mode === "budget" ? 2 : mode === "replan-budget" ? 5 : 8,
+					maxRequests: mode === "budget" ? 2 : mode === "replan-budget" ? 5 : mode === "case-limit" ? 14 : 8,
 				},
 			}),
 		);
@@ -94,18 +98,38 @@ it
 			testing = 0;
 		const wire: string[] = [];
 		let initialTools = "";
+		const toolBytes: number[] = [];
 		const stub = await startStubProvider((body, response) => {
 			const index = ++sequence;
 			if (cli && index === 1) initialTools = JSON.stringify(body.tools);
+			if (cli) toolBytes.push(body.tools ? Buffer.byteLength(JSON.stringify(body.tools)) : 0);
 			wire.push(JSON.stringify(body.messages));
 			const call = (name: string, args: Record<string, unknown>) => toolCallSse(name, args, index + 40, 12);
 			const generation = JSON.stringify((body.messages as unknown[])[0]).includes("preparing a pytest suite");
 			if (generation) testing++;
 			const n = index - testing;
+			if (generation && mode === "case-limit") {
+				const count = testing === 2 ? 17 : 16;
+				const cases = (sign: number) =>
+					Array.from({ length: count }, (_, i) => {
+						const value = sign * (i + 1);
+						return [value, value + 1];
+					});
+				const draft = "import pytest\nfrom calc import add_one\n" +
+					[1, -1].map((sign, i) =>
+						`@pytest.mark.parametrize("n,y", ${JSON.stringify(cases(sign))})\n` +
+						`def test_increment_${i}(n,y): assert add_one(n)==y\n`,
+					).join("");
+				const reply = testing % 2
+					? call("read", { path: "calc.py" })
+					: textSse("```python\n" + draft + "```", 90, 300);
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(reply);
+				return;
+			}
 			if (replan || retry) {
 				const send = (s: string) => response.writeHead(200, { "Content-Type": "text/event-stream" }).end(s);
 				const batch = (...calls: { name: string; args: Record<string, unknown> }[]) =>
-					toolCallsSse(calls, index + 40, 12, true);
+					toolCallsSse(calls, longReview ? 7998 + n : index + 40, 12, true);
 				const tests = { name: "run_tests", args: {} };
 				const edit = (oldText: string, newText: string) => ({
 					name: "edit",
@@ -119,7 +143,7 @@ it
 									? source
 									: "from calc import parse\ndef test_signed():\n    assert parse(-3) == -3\n") +
 								"```",
-							54,
+							longReview ? 3321 : 54,
 							15,
 						),
 					);
@@ -424,7 +448,9 @@ it
 					const command =
 						"/enhanced-task-run " +
 						JSON.stringify({
-							goal: options.goal,
+							goal:
+								options.goal +
+								(longReview ? " 验收示例：" + "输入零应当返回一。".repeat(mode === "cli-review-overflow" ? 250 : 220) : ""),
 							files: options.files,
 							editFiles: options.editFiles,
 							newFiles: options.newFiles,
@@ -438,7 +464,6 @@ it
 					const summary = JSON.parse(notices.at(-1)!);
 					workspaces.add(summary.workspace);
 					if (replan || retry) {
-						expect(summary.status, JSON.stringify([notices, wire.map((s) => s.slice(-290))])).toBe("completed");
 						const scope = createTaskStorageScope(
 							createProjectScope({ cwd: summary.workspace, agentDir }),
 							agentDir,
@@ -449,9 +474,38 @@ it
 							const events = db.modelPlanEvents(summary.taskId);
 							const receipts = task.evidence.filter((e) => e.pytest);
 							const ledger = storedBudgetSnapshot({ databasePath: scope.databasePath, id: summary.taskId })!;
+							if (mode === "cli-review-overflow") {
+								expect(summary).toMatchObject({ status: "budget_exhausted", blocked: "GATEWAY_TOKEN_BUDGET" });
+								expect(task.steps[0]).toMatchObject({ status: "completed", verificationStatus: "passed" });
+								expect(sequence).toBe(4);
+								expect(ledger.status.denials).toMatchObject([
+									{ upstreamForwarded: false, reservationDiagnostics: { stage: "final", remainingTokenHeadroom: 22_628 } },
+								]);
+								return;
+							}
+							expect(summary.status, JSON.stringify([ledger.status.denials, notices, wire.map((s) => s.slice(-290))])).toBe(
+								"completed",
+							);
+							expect(initialTools).toContain("enhanced_task_plan_update");
+							expect(toolBytes.at(-1)).toBe(0);
+							expect(wire.at(-1)).toContain("Host evidence");
+							expect(wire.at(-1)).toContain("Approved editable files");
+							expect(wire.at(-1)).toContain("run_tests");
 							expect(ledger.status.requestsStarted).toBe(sequence);
 							expect(ledger.status.requestsStarted).toBeLessThanOrEqual(8);
 							expect(ledger.status.actualTotalTokens).toBe(summary.tokens);
+							if (longReview) {
+								// Same remaining headroom as the real checkout task before its final review.
+								const review = ledger.status.requestOutcomes.at(-1)!.reservationDiagnostics;
+								expect(review.stage).toBe("final");
+								expect(review.minimumOutputTokens).toBe(128);
+								expect(review.outputTokenLimit).toBeLessThanOrEqual(512);
+								expect(ledger.status.requestOutcomes[0]!.reservationDiagnostics.stage).toBe("edit");
+								expect(review.remainingTokenHeadroom).toBe(22_628);
+								expect(review.inputSafetyMarginTokens).toBe(4096);
+								expect(review.candidateReservedTokens).toBeLessThanOrEqual(22_628);
+								expect(review.candidateReservedTokens + toolBytes[0]!).toBeGreaterThan(22_628);
+							}
 							expect(task.task.status).toBe("completed");
 							expect(
 								task.steps.every((s) => s.status === "completed" && s.verificationStatus === "passed"),
@@ -811,6 +865,16 @@ it
 			expect(result.task?.steps[0]?.verificationStatus).toBe("passed");
 			if (reuse) expect(testing).toBe(0);
 
+			if (mode === "case-limit") {
+				expect(wire[4]).toMatch(/34 expanded cases.*limit is 32/);
+				expect(progress.some((message) => /参数化展开后.*34.*上限.*32/.test(message))).toBe(true);
+				expect(result.suites).toHaveLength(1);
+				expect(result.suites[0]).toMatchObject({ version: 2, baseline: { failed: 32, passed: 0 } });
+				expect(result.task?.evidence.find((e) => e.pytest)?.pytest).toMatchObject({ passed: 32, failed: 0 });
+				expect(result.budget.requestsStarted).toBe(9);
+				expect(result.budget.limits.maxRequests).toBe(14);
+				return;
+			}
 			if (mode === "revision") {
 				expect(testing).toBe(2);
 				expect(result.suites[0]?.version).toBe(2);

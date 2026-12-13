@@ -32,8 +32,26 @@ def effective_check(item):
         return False
 `;
 
+export const MAX_GENERATED_CASES = 32;
 export const generatedSourceCheck = String.raw`
 # Runs only inside the Docker snapshot, before importing any project file.
+raises_exit = type(pytest.raises(ValueError)).__exit__.__code__
+raises_failure = pytest.fail.Exception
+
+def missing_expected_exception(node, exc):
+    # A missing exception is raised by the context manager as the test exits
+    # the with block. Never classify by exception message or pytest.fail alone.
+    if exc.type is not raises_failure:
+        return False
+    frame = exc.value.__traceback__
+    while frame:
+        if frame.tb_frame.f_code is getattr(node.obj, "__code__", None):
+            exit_frame = frame.tb_next
+            return (exit_frame is not None and exit_frame.tb_frame.f_code is raises_exit
+                    and exit_frame.tb_frame.f_locals.get("exc_type", False) is None)
+        frame = frame.tb_next
+    return False
+
 def check_generated(path, allowed):
     def require(ok, node):
         if not ok: raise ValueError("unsupported test at line %d" % getattr(node, 'lineno', 0))
@@ -89,7 +107,10 @@ def check_generated(path, allowed):
             require(isinstance(d,ast.Call) and ast.unparse(d.func)=="pytest.mark.parametrize"
                     and len(d.args)==2 and not d.keywords and isinstance(d.args[0],ast.Constant)
                     and isinstance(d.args[0].value,str) and isinstance(d.args[1],(ast.List,ast.Tuple))
-                    and 0<len(d.args[1].elts)<=32 and literal(d.args[1]),d)
+                    and len(d.args[1].elts)>0,d)
+            if len(d.args[1].elts)>${MAX_GENERATED_CASES}:
+                raise ValueError("GENERATED_CASE_LIMIT %d" % len(d.args[1].elts))
+            require(literal(d.args[1]),d)
             labels=[v.strip() for v in d.args[0].value.split(",")]
             require(set(labels)==params-fixtures and len(set(labels))==len(labels),d)
         else: require(params<=fixtures,n)

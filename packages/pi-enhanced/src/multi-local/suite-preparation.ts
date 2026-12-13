@@ -9,6 +9,7 @@ import {
 	type PytestEvidence,
 	pytestFileVersions,
 } from "../sandbox/pytest.ts";
+import { MAX_GENERATED_CASES } from "../sandbox/pytest-quality.ts";
 import { readSnapshotFile } from "../sandbox/snapshot-file.ts";
 import {
 	type AcceptanceCriterion,
@@ -74,6 +75,7 @@ export function planSuite(
 	};
 }
 export async function prepareSuite(input: {
+	onCaseLimit?: (count: number, limit: number) => void;
 	testContext?: boolean;
 	artifactId?: string;
 	remainingMs?: () => number;
@@ -317,21 +319,32 @@ export async function prepareSuite(input: {
 				diagnostic: publicPytestDiagnostic(result.diagnostic, current.tests, suite.files),
 			};
 		} catch (e) {
+			// Only a bounded number from a rejected run may enter the revision prompt.
+			const count =
+				s.generated && result.status === "unsupported"
+					? Number(/GENERATED_CASE_LIMIT (\d{1,6})\s*$/.exec(result.output)?.[1])
+					: 0;
+			if (count > MAX_GENERATED_CASES) input.onCaseLimit?.(count, MAX_GENERATED_CASES);
 			if (
 				!s.generated ||
 				s.attempt >= 2 ||
 				s.runs >= s.baselineLimit ||
 				result.status === "timeout" ||
 				result.status === "sandbox_error"
-			)
+			) {
+				if (count > MAX_GENERATED_CASES) throw Error("MA4_GENERATED_CASE_LIMIT");
 				throw e;
+			}
 			const rejection =
 				/SOURCE_REJECTED (SyntaxError|ValueError|UnicodeError) (\d+)(?: unsupported test at line (\d+))?/.exec(
 					result.output,
 				);
-			feedback = rejection
-				? "Unsupported Python: " + rejection[1] + " at line " + (rejection[3] ?? rejection[2])
-				: "Baseline did not validate the proposed tests; review the contract and imports.";
+			feedback =
+				count > MAX_GENERATED_CASES
+					? `Generated tests have ${count} expanded cases. The file limit is ${MAX_GENERATED_CASES}. Remove redundant parameter rows while retaining distinct requirements and boundary cases.`
+					: rejection
+						? "Unsupported Python: " + rejection[1] + " at line " + (rejection[3] ?? rejection[2])
+						: "Baseline did not validate the proposed tests; review the contract and imports.";
 			if (input.testContext)
 				feedback += " " + JSON.stringify({ status: result.status, passed: result.passed, failed: result.failed });
 			save(

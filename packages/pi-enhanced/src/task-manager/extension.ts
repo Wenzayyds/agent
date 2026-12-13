@@ -24,6 +24,7 @@ export interface TaskManagerExtensionOptions {
 	initialBinding?: { taskId: string; stepId: string };
 	planReflection?: boolean | "review-only";
 	product?: {
+		onReview?: () => void;
 		onProgress?: (message: string) => void;
 		taskId: string;
 		files: readonly string[];

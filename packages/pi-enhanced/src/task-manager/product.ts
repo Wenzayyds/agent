@@ -604,6 +604,8 @@ export async function runProductTask(input: ProductTaskOptions) {
 			});
 		};
 		const prepared = await prepareSuite({
+			onCaseLimit: (count, limit) =>
+				input.onProgress?.(`测试草稿被拒绝，参数化展开后有 ${count} 项，单文件上限为 ${limit} 项。`),
 			state,
 			save,
 			remainingMs: () => testBudget().remaining,
@@ -824,12 +826,16 @@ export async function runProductTask(input: ProductTaskOptions) {
 			preexistingOnly: result.preexistingOnly,
 		};
 	}
+	let reviewing = false;
 	const manager = createTaskManagerExtension({
 		agentDir,
 		product: {
 			taskId,
 			files: policy.files,
 			onProgress: input.onProgress,
+			onReview: () => {
+				reviewing = true;
+			},
 			guard(snapshot, addedChecks) {
 				active();
 				assertOriginalSupport();
@@ -1023,7 +1029,8 @@ export async function runProductTask(input: ProductTaskOptions) {
 					return false;
 				}
 			},
-			outputPolicy: () => stageOutputPolicy("edit", MULTI_AGENT_OUTPUT_TOKENS, gateway.status(), code, false),
+			outputPolicy: () =>
+				stageOutputPolicy(reviewing ? "final" : "edit", MULTI_AGENT_OUTPUT_TOKENS, gateway.status(), code, false),
 		});
 		if (startupError) throw startupError;
 		if (

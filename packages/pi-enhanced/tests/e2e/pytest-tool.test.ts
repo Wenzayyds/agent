@@ -95,6 +95,33 @@ it("blocks native edit when CCR auto has no trusted Sandbox", async () => {
 });
 
 describe.skipIf(!image)("isolated pytest", () => {
+	it("identifies a missing expected exception only at the generated pytest.raises site", async () => {
+		const root = mkdtempSync(join(tmpdir(), "pi-pytest-test-"));
+		try {
+			writeFileSync(join(root, "calc.py"), `import pytest
+def parse(n):
+    if n == 1: raise TypeError()
+    if n == 2: pytest.fail("DID NOT RAISE <class 'ValueError'>")
+    if n == 3:
+        with pytest.raises(ValueError): pass
+    if n == 4: raise ValueError()
+    return n
+`);
+			writeFileSync(join(root, "test_calc.py"), `import pytest
+from calc import parse
+@pytest.mark.parametrize("n", [0, 1, 2, 3, 4])
+def test_parse(n):
+    with pytest.raises(ValueError): parse(n)
+`);
+			const run = createPytestExecutor(sandboxConfigForTesting({ workspace: root }), policy(), false, true, true, ["test_calc.py"]);
+			let sites: readonly string[] | undefined;
+			const result = await run(["test_calc.py"], undefined, (evidence) => {
+				sites = evidence.comparison?.assertionNodes;
+			});
+			expect(result).toMatchObject({ status: "failed", passed: 1, failed: 4, assertionFailuresOnly: false });
+			expect(sites).toEqual(["test_calc.py::test_parse[0]"]);
+		} finally { clean(root); }
+	});
 	it("compares full item outcomes against the same pytest fixture and environment", async () => {
 		const root = mkdtempSync(join(tmpdir(), "pi-pytest-test-"));
 		try {

@@ -440,6 +440,7 @@ export function registerTaskV2(
 	getRuntime: () => TaskRuntime | undefined,
 	planReflection: boolean | "review-only" = true,
 	product?: {
+		onReview?: () => void;
 		onProgress?: (message: string) => void;
 		taskId: string;
 		files: readonly string[];
@@ -547,6 +548,19 @@ export function registerTaskV2(
 			].join("\n"),
 		};
 	});
+	if (productTaskId) {
+		// The read-only review needs the full transcript, but cannot invoke any tools.
+		// Omit their schemas before the Gateway measures and reserves the actual request.
+		pi.on("before_provider_request", ({ payload, acceptsPayload }, ctx) => {
+			if (!run?.reviewing || run.session !== ctx.sessionManager.getSessionId()) return;
+			if (!payload || typeof payload !== "object" || !("tools" in payload) || !Array.isArray(payload.tools)) return;
+			const review: Record<string, unknown> = { ...payload };
+			delete review.tools;
+			delete review.tool_choice;
+			delete review.parallel_tool_calls;
+			return acceptsPayload?.(review) === false ? undefined : review;
+		});
+	}
 	pi.on("tool_call", (_event, ctx) => {
 		if (run?.reviewing && run.session === ctx.sessionManager.getSessionId()) {
 			ctx.abort();
@@ -616,6 +630,7 @@ export function registerTaskV2(
 		}
 		if (event.context.pendingMessages.length) return;
 		run.reviewing = true;
+		product?.onReview?.();
 		const evidence = reviewEvidence(service, snapshot);
 		return {
 			continue: true,

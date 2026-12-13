@@ -6,6 +6,7 @@ import {
 	type PytestEvidence,
 	type PytestResult,
 } from "../sandbox/pytest.ts";
+import { MAX_GENERATED_CASES } from "../sandbox/pytest-quality.ts";
 import { digest } from "./protocol.ts";
 
 export interface AcceptanceCriterion {
@@ -110,7 +111,7 @@ export function freezeTestSuite(draft: SuiteDraft, baseline: PytestEvidence, res
 			const nodes = ids.tests.filter((n) => n.startsWith(file.path + "::"));
 			requireValid(
 				nodes.length > 0 &&
-					nodes.length <= 32 &&
+					nodes.length <= MAX_GENERATED_CASES &&
 					Buffer.byteLength(file.content) <= 65536 &&
 					ids.checkedSources?.includes(file.path) &&
 					nodes.every((n) => Object.hasOwn(mapping, n.slice(file.path.length + 2))),
