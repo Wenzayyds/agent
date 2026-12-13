@@ -216,6 +216,13 @@ it("requires an explicit host config for V2 writes and keeps the legacy toggle",
 		config(agentDir, { mode: "v2", modelPlanTool: true });
 		expect(load().config).toMatchObject({ mode: "v2", hostV2Writes: true });
 		expect(load().errors).toEqual([]);
+		config(join(root, ".pi"), { mode: "v2", multiAgentTokenBudget: true });
+		expect(load().config.enabled).toBe(false);
+		config(join(root, ".pi"), { mode: "v2" });
+		config(agentDir, { mode: "v2", modelPlanTool: true, multiAgentTokenBudget: "true" });
+		expect(load().config.enabled).toBe(false);
+		config(agentDir, { mode: "v2", modelPlanTool: true, multiAgentTokenBudget: true });
+		expect(load().config).toMatchObject({ hostV2Writes: true, multiAgentTokenBudget: true });
 		config(join(root, ".pi"), { mode: "off" });
 		expect(load().config).toMatchObject({ mode: "off", enabled: false, hostV2Writes: false });
 	} finally {

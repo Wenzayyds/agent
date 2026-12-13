@@ -2,6 +2,17 @@ import { z } from "zod";
 import { MAX_GENERATED_CASES } from "../sandbox/pytest-quality.ts";
 
 type GenerationMode = "generated" | "auto";
+export type GenerationFeedback =
+	| string
+	| {
+			code: "MA4_GENERATED_CASE_LIMIT";
+			stage: "static" | "collection";
+			expandedCases: number;
+			lowerBound: boolean;
+			limit: number;
+			remainingRevisions: 1;
+			message: string;
+	  };
 interface GenerationInput {
 	mode: GenerationMode;
 	goal: string;
@@ -9,7 +20,7 @@ interface GenerationInput {
 	existingTests: readonly string[];
 	documents?: readonly string[];
 	collectedTests?: readonly string[];
-	revisionReason?: string;
+	revisionReason?: GenerationFeedback;
 }
 
 export function makeTestGenerationPrompt(input: GenerationInput): string {
@@ -18,8 +29,11 @@ export function makeTestGenerationPrompt(input: GenerationInput): string {
 		"Identify observable acceptance criteria. Include normal, boundary, error, regression and bug-reproduction cases where the stated contract supports them.",
 		'If the requested behavior is materially ambiguous, return only JSON {"kind":"clarification","question":"the specific decision the user must make"}. Do not guess expected results.',
 		"Return a single complete python fenced block containing only the exact pytest source (max 64 KiB). Alternatively return JSON {kind:'generated',source:'...'} with the complete Python string. No filenames.",
-		`At most ${MAX_GENERATED_CASES} cases per generated file after parametrization. Count each parameter row and each plain test as one, summed across all functions. Check the total before replying. Prefer a compact set of distinct cases covering the requirements.`,
-		"Import public functions from listed source modules only. Each test must exercise the function via assert function(literal_args) == literal or pytest.raises(ValueError) around one such call. For pytest.mark.parametrize use literal values only, no expressions (including powers or sums). No hooks, environment access, dynamic calls, skips or plugins. Base expectations on the requirement.",
+		`At most ${MAX_GENERATED_CASES} cases per generated file after parametrization, counted by pytest collection. Count each parameter row and each plain test as one. For stacked decorators multiply row counts (3 x 4 = 12 cases), then sum across functions. Avoid dynamic parameters. Prefer a compact set of distinct cases. Check the total before replying.`,
+		"Only import pytest, import copy for input snapshots, and public APIs from the listed source modules. No other library imports, aliases, helpers, hooks, plugins, skips or environment access.",
+		"Use positional arguments. Assign fresh locals once to literals, copied inputs or public function results. Assert actual results, public fields, indexes or len(result) against expected values. Multiple assertions are allowed. For exceptions use with pytest.raises(ValueError): around one call.",
+		"For non-mutation, compare list or dict inputs after the call. Use this pattern with the actual API.\n    items = [1, 2]\n    before = copy.deepcopy(items)\n    function(items)\n    assert items == before",
+		"For pytest.mark.parametrize use a string of argument names and literal rows only, no expressions (including powers or sums). Pass parameters directly. Derive expected values from the requirement.",
 		"If the function exists, test behavior directly without hasattr. Only for an absent API, put assert hasattr(module, 'function') immediately before a behavioral assertion in the same test. Standalone existence tests are rejected.",
 		"Only == is allowed for comparisons, including parametrized tests. Never use !=, ordering, arithmetic, assert messages or repeated cases. Prefer a single compact parametrized test for similar examples.",
 		input.mode === "auto"

@@ -19,6 +19,12 @@ it("preserves the original task and only permits known collected cases for cover
 	expect(prompt).toContain("no expressions");
 	expect(prompt).toMatch(/32.*after parametrization/);
 	expect(prompt).toContain("each parameter row");
+	expect(prompt).toContain("import copy");
+	expect(prompt).toContain("copy.deepcopy");
+	expect(prompt).toContain("multiply");
+	expect(prompt).toContain("dynamic");
+	expect(prompt).toContain("assert items == before");
+	expect(prompt).toContain("positional");
 	const reply = { kind: "covered", criteria: [{ id: "zero", text: "zero remains open", tests: [target] }] };
 	expect(parseTestGenerationReply(JSON.stringify(reply), "auto", [target])).toEqual(reply);
 	expect(() => parseTestGenerationReply(JSON.stringify(reply), "generated", [target])).toThrow();

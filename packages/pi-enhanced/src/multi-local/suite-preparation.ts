@@ -20,7 +20,7 @@ import {
 } from "./frozen-suite.ts";
 import { digest, type MultiLocalRequest, publicPytestDiagnostic } from "./protocol.ts";
 
-import { makeTestGenerationPrompt, parseTestGenerationReply } from "./test-generation.ts";
+import { type GenerationFeedback, makeTestGenerationPrompt, parseTestGenerationReply } from "./test-generation.ts";
 import { discoverTestSource } from "./test-source.ts";
 
 export interface SuitePreparation {
@@ -34,7 +34,7 @@ export interface SuitePreparation {
 	documents: string[];
 	generated?: GeneratedPytest;
 	acceptedReply?: string;
-	revisionDraft?: { path: string; replyHash: string; attempt: number; reason: string };
+	revisionDraft?: { path: string; replyHash: string; attempt: number; reason: GenerationFeedback };
 	attempt: number;
 	runs: number;
 	generationLimit: number;
@@ -182,7 +182,7 @@ export async function prepareSuite(input: {
 	let generate =
 		s.mode !== "provided" && (needsReview || !observed?.evidence.comparison?.assertionNodes?.some((n) => mapping[n]));
 	let feedback = input.testContext ? s.revisionDraft?.reason : undefined;
-	const rememberRejected = (raw: string, reason: string) => {
+	const rememberRejected = (raw: string, reason: GenerationFeedback) => {
 		if (!input.testContext) return undefined;
 		if (Buffer.byteLength(raw) > 128 * 1024 || raw.split("\n").some((line) => Buffer.byteLength(line) > 48 * 1024))
 			throw Error("MA4_CONTEXT_DRAFT_TOO_LARGE");
@@ -319,11 +319,12 @@ export async function prepareSuite(input: {
 				diagnostic: publicPytestDiagnostic(result.diagnostic, current.tests, suite.files),
 			};
 		} catch (e) {
-			// Only a bounded number from a rejected run may enter the revision prompt.
-			const count =
+			// Do not forward arbitrary container output to the model.
+			const overflow =
 				s.generated && result.status === "unsupported"
-					? Number(/GENERATED_CASE_LIMIT (\d{1,6})\s*$/.exec(result.output)?.[1])
-					: 0;
+					? /(STATIC_MIN|STATIC|COLLECTION) GENERATED_CASE_LIMIT (\d{1,12})\s*$/.exec(result.output)
+					: null;
+			const count = Number(overflow?.[2] ?? 0);
 			if (count > MAX_GENERATED_CASES) input.onCaseLimit?.(count, MAX_GENERATED_CASES);
 			if (
 				!s.generated ||
@@ -340,13 +341,30 @@ export async function prepareSuite(input: {
 					result.output,
 				);
 			feedback =
-				count > MAX_GENERATED_CASES
-					? `Generated tests have ${count} expanded cases. The file limit is ${MAX_GENERATED_CASES}. Remove redundant parameter rows while retaining distinct requirements and boundary cases.`
-					: rejection
-						? "Unsupported Python: " + rejection[1] + " at line " + (rejection[3] ?? rejection[2])
-						: "Baseline did not validate the proposed tests; review the contract and imports.";
+				rejection && (!overflow || rejection[3])
+					? "Unsupported Python: " + rejection[1] + " at line " + (rejection[3] ?? rejection[2])
+					: "";
+			if (rejection?.[3]) {
+				feedback += result.output.includes("DYNAMIC_PARAMETERS")
+					? ". Replace dynamic parameter sources with explicit literal rows."
+					: ". Remove unsupported imports, calls or assignments. Check the entire file.";
+			}
+			if (!feedback && !overflow)
+				feedback = "Baseline did not validate the proposed tests. Review the contract and imports.";
 			if (input.testContext)
 				feedback += " " + JSON.stringify({ status: result.status, passed: result.passed, failed: result.failed });
+			if (overflow && count > MAX_GENERATED_CASES) {
+				const lowerBound = overflow[1] === "STATIC_MIN";
+				feedback = {
+					code: "MA4_GENERATED_CASE_LIMIT",
+					stage: overflow[1] === "COLLECTION" ? "collection" : "static",
+					expandedCases: count,
+					lowerBound,
+					limit: MAX_GENERATED_CASES,
+					remainingRevisions: 1,
+					message: `Generated tests have ${lowerBound ? "at least " : ""}${count} expanded cases. The file limit is ${MAX_GENERATED_CASES}. Regenerate the full suite, combining redundant rows while retaining distinct requirements and boundaries. ${feedback}`,
+				};
+			}
 			save(
 				{
 					generated: undefined,

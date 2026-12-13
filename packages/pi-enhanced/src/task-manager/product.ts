@@ -32,7 +32,12 @@ import {
 	startBudgetGateway,
 } from "../shared/budget-gateway.ts";
 import { loadTaskBudget } from "../shared/config.ts";
-import { MULTI_AGENT_OUTPUT_TOKENS, MULTI_AGENT_REQUEST_LIMITS, TASK_TOKEN_TIERS } from "../shared/task-budget.ts";
+import {
+	MULTI_AGENT_OUTPUT_TOKENS,
+	MULTI_AGENT_REQUEST_LIMITS,
+	multiAgentTokenLimit,
+	TASK_TOKEN_TIERS,
+} from "../shared/task-budget.ts";
 import { loadTaskManagerConfig } from "./config.ts";
 import type { TaskStep } from "./contracts.ts";
 import { createTaskManagerExtension } from "./extension.ts";
@@ -84,7 +89,11 @@ export function productSettings(agentDir: string, cwd: string, baseUrl: string) 
 		{ baseUrl, modelId: "deepseek-flash", pricing: { inputUsdPerMillion: 0.3, outputUsdPerMillion: 1.2 } },
 		loadRoleModelOverrides(agentDir),
 	);
-	const budget = loadTaskBudget({ agentDir, cwd, projectTrusted: false });
+	const host = { agentDir, cwd, projectTrusted: false };
+	const settings = loadTaskBudget(host);
+	const shared = loadTaskManagerConfig(host).config.multiAgentTokenBudget;
+	// Bind the opt-in limit to CLI approval and checkpoint authority. Keep old approvals unchanged.
+	const budget = { ...settings, ...(shared && { maxTotalTokens: multiAgentTokenLimit(settings.tier) }) };
 	return { models, budget };
 }
 function productSandbox(workspace: string, taskId: string, image?: string) {
@@ -375,6 +384,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 	const hostToken = randomUUID();
 	const gateway = await startBudgetGateway({
 		runId: taskId,
+		multiAgentTokenBudget: budget.maxTotalTokens !== undefined,
 		upstreamBaseUrl: models.upstreamBaseUrl,
 		upstreamApiKey: options.provider.apiKey,
 		allowedModel: code.modelId,
@@ -384,7 +394,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 		adminToken: randomUUID(),
 		limits: {
 			tier: budget.tier,
-			maxTotalTokens: TASK_TOKEN_TIERS[budget.tier],
+			maxTotalTokens: budget.maxTotalTokens ?? TASK_TOKEN_TIERS[budget.tier],
 			maxTotalCostUsd: budget.maxTotalCostUsd,
 			maxRequests: budget.maxRequests,
 			maxOutputTokensPerRequest: budget.maxOutputTokensPerRequest,
@@ -428,6 +438,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 		return false;
 	};
 	let lastTestError: string | undefined;
+	let preparationStop: string | undefined;
 	let ready = false;
 	let startupError: unknown;
 	const suites = new Map<string, FrozenTestSuite>();
@@ -474,6 +485,52 @@ export async function runProductTask(input: ProductTaskOptions) {
 		return { s, step, plan };
 	};
 	const version = () => digest([...pytestFileVersions(sandbox, policy)]);
+	function recoverTruncation(role: "code" | "test") {
+		const { s, step } = owned();
+		const status = gateway.status();
+		const last = status.requestOutcomes.at(-1);
+		const stages = role === "test" ? ["generation", "revision"] : ["edit"];
+		const pending = s.provider
+			.getAttempts(taskId)
+			.filter((a) => a.state === "needs_reconciliation" || a.state === "started");
+		// Test generation is nested in exactly one read-only run_tests attempt.
+		if (role === "test") {
+			const run = pending[0];
+			if (
+				pending.length !== 1 ||
+				!run ||
+				run.state !== "started" ||
+				run.toolName !== "run_tests" ||
+				run.stepId !== step.stepId ||
+				run.sessionId !== identity.code.sessionId
+			)
+				return;
+		} else if (pending.length) return;
+		if (
+			status.state !== "ready" ||
+			status.lastError ||
+			status.activeRequests ||
+			status.requestsStarted >= status.limits.maxRequests ||
+			!last?.doneSeen ||
+			!last.usageSeen ||
+			last.outcome !== "completed_done" ||
+			last.requestSequence !== status.requestsStarted ||
+			last.modelStopReason !== "length" ||
+			!stages.includes(last.reservationDiagnostics.stage ?? "") ||
+			status.requestOutcomes.some(
+				(o) =>
+					o !== last && o.modelStopReason === "length" && stages.includes(o.reservationDiagnostics.stage ?? ""),
+			)
+		)
+			return;
+		assertOriginalSupport();
+		input.onProgress?.(
+			`${role === "test" ? "测试草稿" : "代码响应"}达到单次输出上限，被截断。已丢弃不完整响应，将在原预算内重新请求一次。`,
+		);
+		return role === "test"
+			? "Output truncated. Discard the partial draft. Return a concise complete pytest file in one python fence, retaining required coverage."
+			: "Output truncated. No tool call from that response ran. Reissue only one complete tool call at a time, or give a short final answer if done.";
+	}
 	const common = {
 		directory,
 		agentDir,
@@ -494,7 +551,8 @@ export async function runProductTask(input: ProductTaskOptions) {
 		};
 		cancel.throwIfAborted();
 		cancel.addEventListener("abort", abort, { once: true });
-		const previousDenial = gateway.status().denials.at(-1)?.requestSequence;
+		const before = gateway.status();
+		const previousDenial = before.denials.at(-1)?.requestSequence;
 		try {
 			await session.prompt(message);
 			cancel.throwIfAborted();
@@ -512,7 +570,11 @@ export async function runProductTask(input: ProductTaskOptions) {
 				const denial = status.denials.at(-1);
 				const reason =
 					denial && denial.requestSequence !== previousDenial ? denial.code : "TASK_RESPONSE_INCOMPLETE";
-				throw Error(status.lastError ?? reason);
+				if (status.lastError || reason !== "TASK_RESPONSE_INCOMPLETE") throw Error(status.lastError ?? reason);
+				if (preparationStop) throw Error(preparationStop);
+				if (outcome?.modelStopReason === "length" && outcome.requestSequence > before.requestsStarted)
+					throw Error(session === main ? "TASK_CODE_OUTPUT_TRUNCATED" : "TASK_TEST_OUTPUT_TRUNCATED");
+				throw Error(reason);
 			}
 			return last.content
 				.filter((x) => x.type === "text")
@@ -643,6 +705,10 @@ export async function runProductTask(input: ProductTaskOptions) {
 							path === draft.path &&
 							createHash("sha256").update(readSnapshotFile(workspace, path)).digest("hex") === draft.replyHash),
 					assertBudget: check,
+					recoverTruncation: () => {
+						check();
+						return recoverTruncation("test");
+					},
 					startWrite: () => false,
 					outputPolicy: () => stageOutputPolicy(stage, MULTI_AGENT_OUTPUT_TOKENS, gateway.status(), code, true),
 				});
@@ -690,6 +756,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 	}
 	async function execute(id: string, cancel: AbortSignal) {
 		const { s, plan, step } = owned();
+		if (preparationStop) throw Error(preparationStop);
 		assertOriginalSupport();
 		if (
 			!s.provider
@@ -990,7 +1057,20 @@ export async function runProductTask(input: ProductTaskOptions) {
 										? error.message
 										: "TASK_TEST_UNAVAILABLE";
 								lastTestError ??= reason;
-								input.onProgress?.("测试未完成 " + reason);
+								// A denied draft request already has a preparation checkpoint. Another
+								// code turn cannot restart it or spend the allowance held for later stages.
+								const futureBudget = reason.startsWith("GATEWAY_FUTURE_");
+								if (
+									futureBudget ||
+									reason === "MA4_GENERATED_CASE_LIMIT" ||
+									reason === "TASK_TEST_OUTPUT_TRUNCATED" ||
+									reason === "TASK_INTERRUPTED_PREPARATION_REVIEW_REQUIRED"
+								) {
+									preparationStop ??= reason;
+									input.onProgress?.(
+										`测试准备中断 ${reason}，${futureBudget ? "无法为后续阶段预留预算，" : ""}未冻结测试。请审查任务记录，重复调用 run_tests 无法恢复。`,
+									);
+								} else input.onProgress?.("测试未完成 " + reason);
 								throw Error(reason);
 							} finally {
 								busy = false;
@@ -999,12 +1079,16 @@ export async function runProductTask(input: ProductTaskOptions) {
 					});
 				},
 			},
-			assertBudget: active,
+			assertBudget: () => {
+				active();
+				if (preparationStop) throw Error(preparationStop);
+			},
+			recoverTruncation: () => recoverTruncation("code"),
 			startWrite: (toolCallId, input) => {
 				try {
 					const { s, step } = owned();
 					assertOriginalSupport();
-					if (busy) return false;
+					if (busy || preparationStop) return false;
 					const attempts = s.provider.getAttempts(taskId);
 					const attempt = attempts.find((a) => a.toolCallId === toolCallId);
 					if (
@@ -1106,17 +1190,14 @@ export async function runProductTask(input: ProductTaskOptions) {
 		const status = gateway.status();
 		if (task && ["draft", "running", "paused"].includes(task.task.status)) {
 			const reason = status.lastError ?? blocked ?? lastTestError;
-			if (
-				(reason && isHardBudgetStop(reason)) ||
-				status.requestsStarted >= budget.maxRequests ||
-				Date.now() >= identity.deadline
-			) {
-				blocked =
-					reason && isHardBudgetStop(reason)
-						? reason
-						: Date.now() >= identity.deadline
-							? "GATEWAY_RUN_TIMEOUT"
-							: "GATEWAY_REQUEST_LIMIT";
+			// Shorter input cannot make the minimum number of remaining requests fit.
+			const budgetStop = reason && (isHardBudgetStop(reason) || reason === "GATEWAY_FUTURE_REQUEST_BUDGET");
+			if (budgetStop || status.requestsStarted >= budget.maxRequests || Date.now() >= identity.deadline) {
+				blocked = budgetStop
+					? reason
+					: Date.now() >= identity.deadline
+						? "GATEWAY_RUN_TIMEOUT"
+						: "GATEWAY_REQUEST_LIMIT";
 				store.finishBudgetRun(taskId, blocked, checkpoint);
 			} else {
 				blocked = reason;

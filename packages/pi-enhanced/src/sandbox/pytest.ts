@@ -63,7 +63,7 @@ export function pytestFileVersions(
 
 const pytestArgs =
 	"['-c', '/dev/null', '-p', 'no:cacheprovider', '--basetemp=/tmp/pytest', '--tb=short', '-r', 'fE', '-q', *sys.argv[1:]]";
-const setup = `import sys, pytest
+const setup = `import sys, pytest, copy
 sys.dont_write_bytecode = True
 sys.path.insert(0, '/workspace')`;
 // Keep one bounded counter per requested target. A pass in another file cannot certify a skipped step.
@@ -103,6 +103,8 @@ class Calls:
     signatures = {}
     assertion_sites = set()
     def pytest_collection_finish(self, session):
+        if generated and [i.nodeid for i in session.items] != collection.nodes:
+            pytest.exit("Generated test collection changed", returncode=2)
         if not self.complete:
             return
         if len(session.items) > 128${checkAssertions ? " or not all(effective_check(item) for item in session.items)" : ""}:
@@ -193,7 +195,7 @@ if ${checkAssertions ? "True" : "False"}:
     for path in generated:
         count = sum(n.startswith(path+"::") for n in collection.nodes)
         if count > ${MAX_GENERATED_CASES}:
-            print("GENERATED_CASE_LIMIT", count)
+            print("COLLECTION GENERATED_CASE_LIMIT", count)
             raise SystemExit(2)
         if not count:
             raise SystemExit(2)

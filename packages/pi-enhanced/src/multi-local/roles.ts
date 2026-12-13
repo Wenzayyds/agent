@@ -116,6 +116,7 @@ interface RoleOptions {
 	permits: Map<string, GatewayDispatchCheck>;
 	outputPolicy?: (postEdit: boolean) => GatewayRequestBudgetPolicy;
 	onInvalidToolArguments?: () => void;
+	recoverTruncation?: () => string | undefined;
 	permitPolicies?: Map<string, GatewayRequestBudgetPolicy>;
 	disableRetries?: boolean;
 	assertBudget: () => void;
@@ -195,6 +196,29 @@ export async function openRole(options: RoleOptions): Promise<AgentSession> {
 		let postEdit = false;
 		let finishCallId: string | undefined;
 		let invalidToolArguments = false;
+		if (options.recoverTruncation) {
+			pi.on("turn_end", (event) => {
+				const message = event.message;
+				if (message.role !== "assistant" || message.stopReason !== "length") return;
+				// Pi rejects the entire truncated batch. Only a fresh turn may issue new calls.
+				invalidToolArguments = true;
+				const calls = message.content.filter((b) => b.type === "toolCall");
+				if (
+					event.outcome !== "completed" ||
+					writes.size ||
+					event.toolResults.length !== calls.length ||
+					calls.some((call, i) => !event.toolResults[i]?.isError || event.toolResults[i]?.toolCallId !== call.id)
+				)
+					return;
+				const content = options.recoverTruncation?.();
+				if (!content) return;
+				invalidToolArguments = false;
+				return {
+					continue: true,
+					entries: [{ type: "custom_message", customType: "enhanced-output-limit", content, display: true }],
+				};
+			});
+		}
 		if (options.finishRepair) {
 			pi.registerTool({
 				name: FINISH_REPAIR,

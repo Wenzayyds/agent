@@ -10,6 +10,106 @@ import { createPytestExecutor, type PytestEvidence } from "../../src/sandbox/pyt
 import { sandboxConfigForTesting } from "../fixtures/runner-support.ts";
 
 const image = process.env.PI_TEST_PYTEST_IMAGE;
+async function checkDraft(source: string, implementation = "def echo(x): return x\n", timeoutMs = 30000) {
+	if (!image) throw Error("PYTEST_IMAGE_MISSING");
+	const root = mkdtempSync(join(tmpdir(), "pi-generated-"));
+	try {
+		const target = "test_generated.py";
+		writeFileSync(join(root, "calc.py"), implementation);
+		writeFileSync(join(root, target), source);
+		const policy = { image, files: ["calc.py", target], tests: [target], timeoutMs };
+		let evidence: PytestEvidence | undefined;
+		const result = await createPytestExecutor(sandboxConfigForTesting({ workspace: root }), policy,
+			false, true, true, [target])([target], undefined, (e) => { evidence = e; });
+		return { result, comparison: evidence?.comparison };
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}
+
+const rows = (label: string, n: number) =>
+	`@pytest.mark.parametrize("${label}", ${JSON.stringify(Array.from({ length: n }, (_, i) => i))})\n`;
+const imports = "import pytest\nfrom calc import echo\n";
+it.skipIf(!image)("counts single rows, stacked products and plain tests without dropping any case", async () => {
+	const draft = imports + rows("n", 3) + "def test_single(n): assert echo(n)==n\n" +
+		rows("x", 4) + rows("y", 7) + "def test_pair(x,y): assert echo([x,y])==[x,y]\n" +
+		"def test_plain(): assert echo(1)==1\n";
+	const ok = await checkDraft(draft);
+	expect(ok.result).toMatchObject({ status: "passed", passed: 32 });
+	expect(ok.comparison?.tests).toHaveLength(32);
+	const tooMany = await checkDraft(draft + "def test_extra(): assert echo(2)==2\n", "raise RuntimeError('must not import')\n");
+	expect(tooMany.result.status).toBe("unsupported");
+	expect(tooMany.result.output).toContain("STATIC GENERATED_CASE_LIMIT 33");
+	expect(tooMany.comparison).toBeUndefined();
+}, 30000);
+
+it.skipIf(!image)("rejects computed parameters before import and enforces actual pytest collection and timeout", async () => {
+	const dynamic = await checkDraft(imports + "@pytest.mark.parametrize('x', echo([1]))\ndef test_dynamic(x): assert echo(x)==x\n");
+	expect(dynamic.result.status).toBe("unsupported");
+	expect(dynamic.result.output).toContain("DYNAMIC_PARAMETERS");
+	const draft = imports + "from calc import test_more\ndef test_plain(): assert echo(1)==1\n";
+	const collected = await checkDraft(draft, "import pytest\ndef echo(n): return n\n" + rows("n", 32) +
+		"def test_more(n): assert echo(n)==n\n");
+	expect(collected.result.status).toBe("unsupported");
+	expect(collected.result.output).toContain("COLLECTION GENERATED_CASE_LIMIT 33");
+	expect(collected.comparison).toBeUndefined();
+	const stalled = await checkDraft(draft, "import time\ntime.sleep(30)\n", 1500);
+	expect(stalled.result.status).toBe("timeout");
+	expect(stalled.comparison).toBeUndefined();
+}, 30000);
+
+it.skipIf(!image)("checks input snapshots and result containers against actual calls, including mutating code", async () => {
+	const draft = imports + `import copy
+def test_snapshot():
+    items = [{"id": 2}, {"id": 1}]
+    before = copy.deepcopy(items)
+    result = echo(items)
+    assert len(result) == 2
+    assert result[0]["id"] == 2
+    assert items == before
+def test_state():
+    order = {"qty": 2}
+    snapshot = order.copy()
+    echo(order)
+    assert order == snapshot
+def test_inline():
+    numbers = [1, 2]
+    echo(numbers)
+    assert numbers == [1, 2]
+`;
+	expect((await checkDraft(draft)).result).toMatchObject({ status: "passed", passed: 3 });
+	const mutant = await checkDraft(draft, "def echo(x):\n    if isinstance(x, list) and isinstance(x[0],dict): x[1]['id']=9\n    else: x.clear()\n    return x\n");
+	expect(mutant.result).toMatchObject({ status: "failed", failed: 3, assertionFailuresOnly: true });
+	expect(mutant.comparison?.assertionNodes).toHaveLength(3);
+	const state = await checkDraft(imports + `@pytest.mark.parametrize("items", [[1], [2,3]])
+def test_state(items):
+    before = items[:]
+    result = echo(items)
+    assert result.values == before
+    assert items == before
+`, "class State:\n    def __init__(self, values): self.values = values\ndef echo(x): return State(x)\n");
+	expect(state.result).toMatchObject({ status: "passed", passed: 2 });
+}, 30000);
+
+it.skipIf(!image)("rejects fake state evidence, unrelated calls and unapproved container operations", async () => {
+	for (const body of [
+		"x = [1]\n    echo([2])\n    assert x == [1]",
+		"x = [1]\n    echo(x)\n    before = copy.deepcopy(x)\n    assert x == before",
+		"x = [1]\n    alias = x\n    echo(x)\n    assert x == alias",
+		"x = echo(1)\n    assert x == x",
+		"x = 1\n    echo(x)\n    assert x == 1",
+		"x = []\n    echo(x)\n    assert x == x",
+		"x = echo(1)\n    assert x.real == x",
+		"x = echo([1])\n    x.clear()\n    assert x == []",
+		"x = copy.copy.__globals__\n    assert echo(1) == 1",
+		"x = echo(1)\n    assert x.__class__ == 1",
+		"echo = copy.deepcopy\n    assert echo(1) == 1",
+	]) {
+		const invalid = await checkDraft(imports + "import copy\ndef test_bad():\n    " + body + "\n");
+		expect(invalid.result.status, body).toBe("unsupported");
+		expect(invalid.comparison).toBeUndefined();
+	}
+}, 60000);
 it.skipIf(!image)(
 	"collects generated tests, rejects two wrong implementations and verifies the fixed code in Docker",
 	async () => {

@@ -4,6 +4,7 @@ import { getEnhancedConfigPaths } from "../shared/config.ts";
 export interface TaskManagerConfig {
 	mode?: "off" | "v1" | "v2";
 	hostV2Writes?: boolean;
+	multiAgentTokenBudget?: boolean;
 	enabled: boolean;
 	modelPlanTool: boolean;
 	contextSummary: boolean;
@@ -63,6 +64,8 @@ export function loadTaskManagerConfig(options: {
 			"maximumEvents",
 			"controlledFiles",
 		]);
+		// Only the trusted host can select the shared Code/Test token allowance.
+		if (path === paths.global) allowed.add("multiAgentTokenBudget");
 		const unknown = Object.keys(value).find((key) => !allowed.has(key));
 		if (unknown) {
 			errors.push(`${path}: unknown task-manager field "${unknown}"`);
@@ -80,6 +83,7 @@ export function loadTaskManagerConfig(options: {
 		}
 		if (
 			typeof candidate.modelPlanTool !== "boolean" ||
+			(candidate.multiAgentTokenBudget !== undefined && typeof candidate.multiAgentTokenBudget !== "boolean") ||
 			typeof candidate.contextSummary !== "boolean" ||
 			!integer(candidate.maximumTasks, 1, 2_000) ||
 			!integer(candidate.maximumSteps, 1, 500) ||

@@ -23,6 +23,7 @@ it
 		"cli-retry",
 		"cli-review-budget",
 		"cli-review-overflow",
+		"cli-shared-budget",
 		"replan-crash",
 		"replan-fail",
 		"replan-budget",
@@ -30,7 +31,15 @@ it
 		"replan-timeout",
 		"replan-switch",
 		"direct",
+		"truncated-edit",
+		"truncated-test",
+		"truncated-twice",
+		"truncated-cancel",
+		"preparation-budget",
+		"preparation-tokens",
 		"revision",
+		"source-policy",
+		"source-overflow",
 		"case-limit",
 		"supplement",
 		"partial",
@@ -61,15 +70,19 @@ it
 		const feature = mode === "feature" || mode === "cli-feature";
 		const replan = mode.includes("replan");
 		const longReview = mode === "cli-review-budget" || mode === "cli-review-overflow";
-		const retry = mode === "cli-retry" || mode === "unknown-write" || longReview;
+		const shared = mode === "cli-shared-budget";
+		const retry = mode === "cli-retry" || mode === "unknown-write" || longReview || shared;
 		mkdirSync(agentDir);
 		writeFileSync(
 			join(agentDir, "pi-enhanced.json"),
 			JSON.stringify({
-				modules: { "task-manager": { mode: "v2", modelPlanTool: true } },
+				modules: { "task-manager": { mode: "v2", modelPlanTool: true, ...(shared && { multiAgentTokenBudget: true }) } },
 				budget: {
 					tier: cli && !replan && !retry ? "standard" : "premium",
+					...(mode.startsWith("truncated-") && { maxOutputTokensPerRequest: 2048 }),
 					maxRequests: mode === "budget" ? 2 : mode === "replan-budget" ? 5 : mode === "case-limit" ? 14 : 8,
+					...(mode === "preparation-budget" && { maxRequests: 4 }),
+					...(mode === "preparation-tokens" && { tier: "economy" }),
 				},
 			}),
 		);
@@ -107,7 +120,22 @@ it
 			const call = (name: string, args: Record<string, unknown>) => toolCallSse(name, args, index + 40, 12);
 			const generation = JSON.stringify((body.messages as unknown[])[0]).includes("preparing a pytest suite");
 			if (generation) testing++;
-			const n = index - testing;
+			const n = index - testing - (mode === "truncated-edit" && index > 4 ? 1 : 0);
+			if (mode === "truncated-edit" && index === 4) {
+				const broken = toolCallsSse([
+					{ name: "edit", args: { path: file, edits: [{ oldText: "return n", newText: "return 999" }] } },
+					{ name: "edit", args: { path: "unfinished" } },
+				], 72, 2048, true)
+					.replace(JSON.stringify(JSON.stringify({ path: "unfinished" })), JSON.stringify('{"path":"unfin'))
+					.replace('"finish_reason":"tool_calls"', '"finish_reason":"length"');
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(broken);
+				return;
+			}
+			if (generation && (mode === "truncated-twice" || mode === "truncated-cancel" || (mode === "truncated-test" && testing === 1))) {
+				const draft = textSse("```python\ndef test_cut(", 51, 2048).replace('"finish_reason":"stop"', '"finish_reason":"length"');
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(draft);
+				return;
+			}
 			if (generation && mode === "case-limit") {
 				const count = testing === 2 ? 17 : 16;
 				const cases = (sign: number) =>
@@ -312,12 +340,23 @@ it
 				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(result);
 				return;
 			}
+			if (generation && (mode === "source-overflow" || (mode === "source-policy" && testing === 1))) {
+				const rows = (sign: number) => Array.from({ length: 17 }, (_, i) => [sign * i, sign * i + 1]);
+				const rejected = (testing === 1 ? "import os\n" : "") + "import pytest\nfrom calc import add_one\n" +
+					[1, 2].map((i) =>
+						`@pytest.mark.parametrize("n,y", ${JSON.stringify(rows(i === 1 ? 1 : -1))})\n` +
+						`def test_group_${i}(n,y): assert add_one(n)==y\n`,
+					).join("") +
+					(testing === 1 ? "def test_bad():\n    n = copy.deepcopy(1)\n    assert add_one(n)==2\n" : "");
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(textSse("```python\n" + rejected + "```", 51, 300));
+				return;
+			}
 			const answer = generation
 				? textSse(
 						"```python\n" +
 							(mode === "revision" && testing === 1
 								? "def test_invalid(: pass\n"
-								: testing === 1 || mode === "revision"
+								: testing === 1 || mode === "revision" || mode === "source-policy" || mode === "truncated-test"
 									? code
 									: "from calc import add_one\ndef test_other(): assert add_one(2)==3\n") +
 							"```",
@@ -388,6 +427,7 @@ it
 				signal: controller.signal,
 				onProgress(message: string) {
 					progress.push(message);
+					if (mode === "truncated-cancel" && message.includes("截断")) controller.abort();
 					if (!workspace) {
 						const id = /[a-f0-9-]{36}/.exec(message)?.[0];
 						if (id)
@@ -437,7 +477,10 @@ it
 						notify: (m) => {
 							notices.push(m);
 						},
-						confirm: async () => approved,
+						confirm: async (_title, message) => {
+							if (shared) expect(message).toMatch(/"maxTotalTokens":\s*100000/);
+							return approved;
+						},
 					});
 					harness.settingsManager.setProjectTrusted(true);
 					await harness.session.bindExtensions({ mode: "tui", uiContext: ui });
@@ -494,6 +537,13 @@ it
 							expect(ledger.status.requestsStarted).toBe(sequence);
 							expect(ledger.status.requestsStarted).toBeLessThanOrEqual(8);
 							expect(ledger.status.actualTotalTokens).toBe(summary.tokens);
+							if (shared) {
+								expect(ledger.status.limits).toMatchObject({ maxTotalTokens: 100_000, maxRequests: 8, maxTotalCostUsd: 0.03 });
+								const gen = ledger.status.requestOutcomes.find((o) => o.reservationDiagnostics.stage === "generation");
+								expect(gen?.reservationDiagnostics).toMatchObject({
+									futureReservedRequests: 2, futureReservedTokens: 17_024, inputSafetyMarginTokens: 4096,
+								});
+							}
 							if (longReview) {
 								// Same remaining headroom as the real checkout task before its final review.
 								const review = ledger.status.requestOutcomes.at(-1)!.reservationDiagnostics;
@@ -741,6 +791,49 @@ it
 			}
 			let result = await runProductTask(options);
 			workspaces.add(result.workspace);
+			if (mode === "source-overflow") {
+				expect(result.blocked).toBe("MA4_GENERATED_CASE_LIMIT");
+				expect(sequence).toBe(4);
+				expect(testing).toBe(2);
+				expect(result.suites).toHaveLength(0);
+				expect(result.changes).toHaveLength(0);
+				return;
+			}
+			if (mode === "preparation-budget" || mode === "preparation-tokens") {
+				const code = mode === "preparation-budget" ? "GATEWAY_FUTURE_REQUEST_BUDGET" : "GATEWAY_FUTURE_TOKEN_BUDGET";
+				expect(result.budget.denials).toMatchObject([{ code, upstreamForwarded: false }]);
+				expect(sequence).toBe(2);
+				expect(result.blocked).toBe(code);
+				expect(result.task?.task.status).toBe(mode === "preparation-budget" ? "budget_exhausted" : "paused");
+				expect(progress.join(" ")).toContain("测试准备中断 " + code);
+				expect(progress.join(" ")).toContain("审查");
+				expect(result.suites).toHaveLength(0);
+				expect(result.changes).toHaveLength(0);
+				return;
+			}
+			if (mode.startsWith("truncated-")) {
+				expect(result.budget.requestOutcomes.find((o) => o.modelStopReason === "length")?.actualMaxTokens).toBe(2048);
+				expect(result.budget.requestsStarted).toBe(sequence);
+				expect(result.budget.limits.maxTotalTokens).toBe(50_000);
+				expect(progress.join(" ")).toContain("截断");
+				if (mode === "truncated-twice" || mode === "truncated-cancel") {
+					expect(testing).toBe(mode === "truncated-twice" ? 2 : 1);
+					expect(sequence).toBe(2 + testing);
+					expect(result.suites).toHaveLength(0);
+					expect(result.changes).toHaveLength(0);
+					expect(result.task?.task.status).not.toBe("completed");
+					expect(result.blocked).toBe(mode === "truncated-twice" ? "TASK_TEST_OUTPUT_TRUNCATED" : "TASK_CANCELLED_OR_TIMEOUT");
+					if (mode === "truncated-twice") expect(progress.join(" ")).toContain("审查");
+					return;
+				}
+				expect(wire[mode === "truncated-edit" ? 4 : 3]).toContain(mode === "truncated-edit" ? "one complete tool call" : "complete pytest");
+				expect(result.suites[0]?.version).toBe(1);
+				expect(result.task?.task.status).toBe("completed");
+				expect(result.changes[0]?.after).toBe("def add_one(n):\n    return n + 1\n");
+				expect(result.suites[0]?.files.at(-1)?.content).toBe(source);
+				expect(result.task?.steps[0]?.verificationStatus).toBe("passed");
+				return;
+			}
 			if (mode === "missing-write" || mode === "unknown-write") {
 				expect(failedWrite).not.toBe("");
 				if (mode === "unknown-write") expect(result.task?.task.status).toBe("needs_reconciliation");
@@ -867,6 +960,12 @@ it
 
 			if (mode === "case-limit") {
 				expect(wire[4]).toMatch(/34 expanded cases.*limit is 32/);
+				const revision = JSON.parse(wire[4]).find((m: { role: string }) => m.role === "user").content;
+				const prompt = typeof revision === "string" ? revision : revision[0].text;
+				const request = JSON.parse(prompt.split("\n").find((s: string) => s.startsWith('{"mode":')));
+				expect(request.revisionReason).toMatchObject({
+					code: "MA4_GENERATED_CASE_LIMIT", stage: "static", expandedCases: 34, limit: 32, remainingRevisions: 1,
+				});
 				expect(progress.some((message) => /参数化展开后.*34.*上限.*32/.test(message))).toBe(true);
 				expect(result.suites).toHaveLength(1);
 				expect(result.suites[0]).toMatchObject({ version: 2, baseline: { failed: 32, passed: 0 } });
@@ -874,6 +973,12 @@ it
 				expect(result.budget.requestsStarted).toBe(9);
 				expect(result.budget.limits.maxRequests).toBe(14);
 				return;
+			}
+			if (mode === "source-policy") {
+				expect(wire[3]).toContain("Unsupported Python: ValueError at line 1");
+				expect(wire[3]).toContain("Remove unsupported imports");
+				expect(wire[3]).toMatch(/35 expanded cases.*limit is 32/);
+				expect(result.suites[0]?.version).toBe(2);
 			}
 			if (mode === "revision") {
 				expect(testing).toBe(2);
@@ -900,7 +1005,7 @@ it
 				expect(testing).toBe(1);
 			}
 			if (!reuse) expect(wire[feature ? 4 : 2]).toContain("preparing a pytest suite");
-			if (!feature && !reuse) expect(wire[mode === "revision" ? 4 : 3]).toContain("failed");
+			if (!feature && !reuse) expect(wire[mode === "revision" || mode === "source-policy" ? 4 : 3]).toContain("failed");
 			if (feature) expect(() => readFileSync(join(root, file))).toThrow("ENOENT");
 			else expect(readFileSync(join(root, "calc.py"), "utf8")).toBe(initial);
 			expect(result.changes[0]?.after).toContain("return n + 1");
