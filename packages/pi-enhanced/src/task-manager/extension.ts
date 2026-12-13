@@ -22,7 +22,7 @@ import { taskText, taskView } from "./view.ts";
 export interface TaskManagerExtensionOptions {
 	agentDir?: string;
 	initialBinding?: { taskId: string; stepId: string };
-	planReflection?: boolean;
+	planReflection?: boolean | "review-only";
 	product?: {
 		onProgress?: (message: string) => void;
 		taskId: string;

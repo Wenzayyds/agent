@@ -438,7 +438,7 @@ function nextStepMessage(snapshot: TaskSnapshot, product = false): string {
 export function registerTaskV2(
 	pi: ExtensionAPI,
 	getRuntime: () => TaskRuntime | undefined,
-	planReflection = true,
+	planReflection: boolean | "review-only" = true,
 	product?: {
 		onProgress?: (message: string) => void;
 		taskId: string;
@@ -518,6 +518,8 @@ export function registerTaskV2(
 					ctx.sessionManager.getBranch().map((e) => e.id),
 				) && { taskId: binding.taskId }),
 		};
+		// A host can supply its own initial instructions while retaining the final review.
+		if (!productTaskId && planReflection === "review-only") return;
 		const targets = runtime.service?.pytestSource?.()?.targets ?? [];
 		return {
 			systemPrompt: [

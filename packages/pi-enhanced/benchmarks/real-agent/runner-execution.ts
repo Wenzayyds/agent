@@ -278,7 +278,8 @@ export async function executeAgent(context: RunnerContext, prepared: PreparedAge
 	else if (switches.task) {
 		const legacySwe = task.swebench && !(swe && "taskMode" in swe.configuration);
 		const taskExtension = context.recoveryPhase ? join(here, "recovery-task.ts")
-			: legacySwe ? join(here, "swe-legacy-task.ts") : join(packageRoot, "extensions", "task-manager.ts");
+			: task.swebench ? join(here, legacySwe ? "swe-legacy-task.ts" : "swe-verified-task.ts")
+			: join(packageRoot, "extensions", "task-manager.ts");
 		extensionArgs.push("--extension", taskExtension);
 	}
 	if (task.swebench) extensionArgs.push("--extension", join(here, "swe-tools.ts"));
