@@ -54,6 +54,17 @@ function budgetView(service: TaskService, id: string) {
 	};
 }
 
+export function hasUnfrozenPreparation(
+	snapshot: TaskSnapshot,
+	events: ReturnType<TaskService["provider"]["modelPlanEvents"]>,
+) {
+	return snapshot.steps.some(
+		(step) =>
+			step.validation?.kind === "prepare_pytest" &&
+			events.some((e) => e.type === "v2_preparation" && e.data.stepId === step.stepId),
+	);
+}
+
 export function taskView(service: TaskService, id: string) {
 	const snapshot = service.get(id);
 	if (!snapshot) return null;
@@ -153,8 +164,10 @@ export function taskView(service: TaskService, id: string) {
 				: (events.findLast((e) => e.type === "v2_blocked" && e.data.revision === task.revision)?.data.reason ??
 					steps.find((s) => s.status === "blocked")?.reason ??
 					(["blocked", "paused", "failed", "needs_reconciliation"].includes(task.status) ? task.status : null));
+	const unfinished = hasUnfrozenPreparation(snapshot, events);
 	const candidate =
 		!!check &&
+		!unfinished &&
 		!unknown &&
 		(!budget || steps.some((s) => s.status === "running")) &&
 		["running", "paused"].includes(task.status) &&
@@ -184,13 +197,15 @@ export function taskView(service: TaskService, id: string) {
 				? "先核对未确认的工具副作用，禁止自动重放"
 				: task.status === "budget_exhausted"
 					? "预算已耗尽，不能继续本次任务"
-					: candidate
-						? budget
-							? "使用原参数和 resume 提交 /enhanced-task-run，仍需核验工作区、会话和预算"
-							: "先执行 /enhanced-task-recovery-list"
-						: finalVerification === "unverified"
-							? "历史收据已过期，需重新验证"
-							: "无可直接恢复的检查点",
+					: unfinished
+						? "测试准备未冻结，请人工审查原始失败原因，禁止重放"
+						: candidate
+							? budget
+								? "使用原参数和 resume 提交 /enhanced-task-run，仍需核验工作区、会话和预算"
+								: "先执行 /enhanced-task-recovery-list"
+							: finalVerification === "unverified"
+								? "历史收据已过期，需重新验证"
+								: "无可直接恢复的检查点",
 		},
 	};
 }

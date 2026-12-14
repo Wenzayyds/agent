@@ -15,6 +15,7 @@ let frozen = 0;
 await runProductTask({
 	...JSON.parse(process.argv[2]!),
 	onProgress(message: string) {
+		if (process.argv[3] === "preparation" && message.includes("MA4_GENERATED_SOURCE_REJECTED")) process.exit(79);
 		if (message.includes("pi_task_") && ++frozen === Number(process.argv[3] ?? 1)) process.exit(79);
 	},
 });

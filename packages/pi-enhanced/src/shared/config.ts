@@ -25,10 +25,13 @@ export function getEnhancedConfigPaths(options: { agentDir: string; cwd: string;
 
 export function loadTaskBudget(
 	location: Parameters<typeof getEnhancedConfigPaths>[0],
-	defaultMaxRequests: number = TASK_BUDGET_DEFAULTS.maxRequests,
+	defaults: number | Omit<TaskBudgetSettings, "tier" | "outputTokensByStage"> = TASK_BUDGET_DEFAULTS,
 	dynamicOutput = false,
 ): TaskBudgetSettings {
-	const settings: TaskBudgetSettings = { tier: DEFAULT_TASK_BUDGET_TIER, ...TASK_BUDGET_DEFAULTS, maxRequests: defaultMaxRequests };
+	const settings: TaskBudgetSettings = {
+		tier: DEFAULT_TASK_BUDGET_TIER,
+		...(typeof defaults === "number" ? { ...TASK_BUDGET_DEFAULTS, maxRequests: defaults } : defaults),
+	};
 	if (dynamicOutput) settings.outputTokensByStage = { ...MULTI_AGENT_OUTPUT_TOKENS };
 	let explicitOutputCap = false;
 	const { global, project } = getEnhancedConfigPaths(location);

@@ -60,8 +60,10 @@ const schema = Type.Union([
 	),
 ]);
 type Input = Static<typeof schema>;
+export type ProductIntent = "bug" | "feature" | "coverage";
 type Owner = {
 	productTaskId?: string;
+	productIntent?: ProductIntent;
 	session: string;
 	reply: string;
 	branch: readonly string[];
@@ -259,7 +261,44 @@ export function updateModelPlan(service: TaskService, owner: Owner, input: Input
 					throw Error(
 						"TASK_V2_TEST_BUDGET: group related checks into fewer pytest steps, including final regression.",
 					);
-				const prepared = prepareSteps(service, input.steps);
+				let prepared = prepareSteps(service, input.steps);
+				// A bug step only finishes after its failing baseline turns green.
+				// Ask for a corrected proposal before persisting a second reproduction.
+				if (owner.productTaskId && (owner.productIntent ?? "bug") === "bug") {
+					for (const [i, step] of prepared.entries()) {
+						if (step.validation?.kind !== "prepare_pytest" || step.validation.timing !== "after") continue;
+						const prior = prepared.findIndex((s) =>
+							s.validation?.kind === "prepare_pytest" && s.validation.timing === "before" &&
+							step.dependsOn?.includes(s.stepId!),
+						);
+						if (prior >= 0)
+							throw Error(
+								`TASK_V2_BUG_PHASE_SPLIT: ${input.steps[prior]!.id} must pass before ${input.steps[i]!.id} starts. ` +
+								"Resubmit create. Keep all requirements and external dependencies. For one bug use one pytest step with timing=before: run_tests, fix, run_tests. For distinct bugs use separate timing=before steps.",
+							);
+					}
+				}
+				// A proposed file read needs no separate completion claim. Never
+				// rewrite dependencies, persisted plans or recovery steps.
+				const [read, work] = prepared;
+				if (
+					owner.productTaskId &&
+					prepared.length === 2 &&
+					read?.validation?.kind === "none" &&
+					work?.validation?.kind === "prepare_pytest" &&
+					!read.dependsOn?.length &&
+					!work.dependsOn?.length &&
+					/^(?:read\b|inspect\b|阅读|读取|查看).*\.py(?!\w)/iu.test(read.title.trim())
+				) {
+					// Validate the full proposal before combining it, including the host step limit.
+					normalizePlan(owner.productTaskId, prepared, service.maximumSteps);
+					prepared = [
+						{
+							...work,
+							expectedOutcome: [read.title, read.expectedOutcome, work.expectedOutcome].join("\n"),
+						},
+					];
+				}
 				const draft = owner.productTaskId
 					? service.replacePlan(owner.productTaskId, 1, prepared)
 					: service.create(input.goal, prepared, owner.session, anchor);
@@ -435,11 +474,78 @@ function nextStepMessage(snapshot: TaskSnapshot, product = false): string {
 	return "Current plan: " + position + ". " + next;
 }
 
+export interface ProductTurnControl {
+	observe(): { version: string; remaining: number; error?: string };
+	pause(reason: string): void;
+}
+
+// The tool result alone does not establish progress. A successful read must
+// expose new material and a plan update must actually change the active plan.
+function turnMonitor() {
+	let previous = "";
+	let idle = 0;
+	let prompted = false;
+	const reads = new Set<string>();
+	return (snapshot: TaskSnapshot, control: ProductTurnControl, readKeys: string[], stopped: boolean) => {
+		const { version, remaining, error } = control.observe();
+		const step = snapshot.steps.find((s) => s.status === "running");
+		const key = JSON.stringify([
+			snapshot.task.planRevision,
+			step?.stepId,
+			step?.validation?.kind,
+			version,
+			snapshot.steps.map((s) => [s.status, s.verificationStatus]),
+		]);
+		const changed = key !== previous;
+		if (changed) {
+			reads.clear();
+			prompted = false;
+		}
+		const fresh = readKeys.some((id) => !reads.has(id));
+		for (const id of readKeys) reads.add(id);
+		previous = key;
+		idle = changed || fresh ? 0 : idle + 1;
+		if (snapshot.task.status !== "running" || !step || remaining <= 0) return;
+		if (idle >= 5) {
+			control.pause("TASK_NO_PROGRESS");
+			return;
+		}
+		if (stopped && prompted) {
+			control.pause("TASK_INCOMPLETE_STEP");
+			return;
+		}
+		if (!stopped && idle < 2) return;
+		if (stopped) prompted = true;
+		const code = stopped ? "TASK_CONTINUE_STEP" : "TASK_NO_PROGRESS";
+		const action =
+			step.validation?.kind === "prepare_pytest"
+				? step.validation.timing === "after"
+					? "Implement before run_tests {}."
+					: "Run run_tests {} before editing."
+				: step.validation?.kind === "pytest"
+					? "Repair based on evidence, then run_tests {}. The host advances verified steps."
+					: "Complete this read-only step via a plan advance if its goal is met.";
+		return JSON.stringify({
+			code,
+			idle,
+			remainingRequests: remaining,
+			stepId: step.stepId,
+			planRevision: snapshot.task.planRevision,
+			verification: step.verificationStatus,
+			lastError: error,
+			next: idle === 2 && !stopped ? "Do not repeat unchanged reads or rejected updates." : action,
+			...(remaining <= 4 && { budget: "Preserve remaining calls for verification and final review." }),
+		});
+	};
+}
+
 export function registerTaskV2(
 	pi: ExtensionAPI,
 	getRuntime: () => TaskRuntime | undefined,
 	planReflection: boolean | "review-only" = true,
 	product?: {
+		intent: ProductIntent;
+		turnControl?: ProductTurnControl;
 		onReview?: () => void;
 		onProgress?: (message: string) => void;
 		taskId: string;
@@ -448,6 +554,7 @@ export function registerTaskV2(
 	},
 ) {
 	const productTaskId = product?.taskId;
+	const monitor = turnMonitor();
 	const display = (ctx: ExtensionContext) =>
 		product?.onProgress ?? (ctx.hasUI ? (message: string) => ctx.ui.notify(message, "info") : undefined);
 	function recordBoundary(service: TaskService, ctx: ExtensionContext) {
@@ -528,12 +635,16 @@ export function registerTaskV2(
 				productTaskId
 					? run.taskId
 						? "Resume the active plan. Do not create another plan."
-						: "First call enhanced_task_plan_update with change.action=create, even for a simple task. Wait for the plan before run_tests or edit. Use testSource=auto so the host discovers or generates tests. Do not specify pytestTarget. Bug reproduction, repair and verification belong in the same pytest step with timing=before. For a new module use timing=after."
+						: "First call enhanced_task_plan_update with change.action=create, even for a simple task. Wait for the plan before run_tests or edit. Use testSource=auto so the host discovers or generates tests. Do not specify pytestTarget. " +
+							(product?.intent === "bug"
+								? "For each bug use one pytest step with timing=before. Run tests to reproduce, fix in that step and rerun until green. Only passing tests complete the step. Never split reproduction and repair."
+								: "For a new module use timing=after. For feature refactoring, protect existing behavior with timing=before. If acceptance requires new public APIs or files, use timing=after and verify both existing and new behavior together.")
 					: "For complex work first create a short plan with enhanced_task_plan_update. Simple requests need no plan.",
 				"Use verification=none only for read-only analysis or design. Advance these steps with status completed. Progress is not independent verification.",
 				"For Python behavior use verification=pytest. Never claim a missing, blocked or stale check passed.",
 				...(productTaskId
 					? [
+							"Default to one pytest step for one deliverable, even across files. Keep reading, editing, repair and verification together. Split only when a prerequisite must be verified before the next step. Put it first and declare dependsOn.",
 							"Group related checks into at most " +
 								Math.floor((MAX_PYTEST_RUNS + 1) / 2) +
 								" pytest steps to reserve final regression runs.",
@@ -614,7 +725,30 @@ export function registerTaskV2(
 		}
 		if (advanced) announcePlan(display(ctx), advanced);
 		snapshot = advanced ?? snapshot;
-		if (!snapshot.steps.every((s) => s.status === "completed") && event.message.stopReason !== "stop") {
+		const complete = snapshot.steps.length > 0 && snapshot.steps.every((s) => s.status === "completed");
+		if (!complete && product?.turnControl) {
+			if (event.context.pendingMessages.length) return;
+			const blocks = event.message.content;
+			const reads = event.toolResults
+				.filter((r) => r.toolName === "read" && !r.isError)
+				.map((r) => {
+					const call = blocks.find((c) => c.type === "toolCall" && c.id === r.toolCallId);
+					// Changing the requested limit without exposing new content is still a repeat.
+					const path = call?.type === "toolCall" ? call.arguments.path : undefined;
+					return createHash("sha256")
+						.update(JSON.stringify([path, r.content]))
+						.digest("hex");
+				});
+			const stopped = event.message.stopReason === "stop";
+			const hint = monitor(snapshot, product.turnControl, reads, stopped);
+			if (hint)
+				return {
+					continue: true,
+					entries: [{ type: "custom_message", customType: "enhanced-task-step", content: hint, display: false }],
+				};
+			if (stopped) return;
+		}
+		if (!complete && event.message.stopReason !== "stop") {
 			if (advanced?.steps.some((s) => s.status === "running"))
 				return {
 					entries: [
@@ -643,7 +777,7 @@ export function registerTaskV2(
 					content: [
 						"Final review. Use the original user request, recorded plan, actual edits and pytest results already in this conversation.",
 						productTaskId
-							? "Answer in the user's language in at most three short sentences. State the change, observed test counts and any missing, stale or blocked requirements. No code, tables, speculation or tool calls."
+							? "Answer in the user's language in at most three short sentences. State the change, observed test counts and any missing, stale or blocked requirements. Behavioral passes alone do not verify structural delegation. Report unverified structure when requested. No code, tables, speculation or tool calls."
 							: "Give the user a final answer in their language. Compare each requirement with the concrete change and observed tests. Identify omissions, stale or missing checks and remaining limitations. Distinguish observed passes from untested inferences. Do not call tools.",
 						"Host evidence (step ordinals start at zero): " + JSON.stringify(evidence),
 					].join("\n"),
@@ -694,7 +828,7 @@ export function registerTaskV2(
 			label: "Maintain task plan",
 			exposure: runtime ? "direct" : "hidden",
 			description: productTaskId
-				? "A plan is required before run_tests or edit. Create it once unless resuming. One update per assistant reply. Use verification=pytest for implementation. The host advances tested steps."
+				? "A plan is required before run_tests or edit. Retry create only if rejected. One update per assistant reply. Use verification=pytest for implementation. The host advances tested steps."
 				: "For complex work, create or advance a scoped task plan. Skip simple tasks. One update per assistant reply. Use verification=none only for read-only steps; code requires host evidence. Replan only when progress requests it.",
 			parameters: Type.Object({ change: schema }, { additionalProperties: false }),
 			execute: async (toolId, input, _signal, _update, ctx: ExtensionContext) => {
@@ -732,6 +866,7 @@ export function registerTaskV2(
 						reply: entry,
 						branch,
 						productTaskId,
+						productIntent: product?.intent,
 						guard: product?.guard,
 						checkpoint: recordBoundary(service, ctx),
 					},

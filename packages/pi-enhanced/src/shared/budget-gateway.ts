@@ -87,7 +87,7 @@ interface RequestAllowance {
 
 export interface BudgetGatewayOptions {
 	requestBudgetPolicy?: (permit: string | undefined, modelId: string) => GatewayRequestBudgetPolicy | undefined;
-	multiAgentTokenBudget?: boolean | "legacy";
+	multiAgentTokenBudget?: boolean | "legacy" | "flash-high";
 	runId: string;
 	upstreamBaseUrl: string;
 	upstreamApiKey: string;
@@ -317,11 +317,11 @@ class BudgetLedger {
 
 	changeTier(
 		tier: TaskBudgetTier,
-		multiAgent: boolean | "legacy",
+		multiAgent: BudgetGatewayOptions["multiAgentTokenBudget"],
 		policy: (limits: BudgetGatewayLimits) => string,
 	): void {
 		if (!Object.hasOwn(TASK_TOKEN_TIERS, tier)) throw new Error("GATEWAY_BUDGET_TIER_INVALID");
-		const maxTotalTokens = multiAgent ? multiAgentTokenLimit(tier, multiAgent === "legacy") : TASK_TOKEN_TIERS[tier];
+		const maxTotalTokens = gatewayTokenLimit(tier, multiAgent);
 		if (
 			!this.durable ||
 			!this.limits.tier ||
@@ -1440,7 +1440,17 @@ function nonnegativeInteger(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+function gatewayTokenLimit(tier: TaskBudgetTier, shared: BudgetGatewayOptions["multiAgentTokenBudget"]): number {
+	if (!shared) return TASK_TOKEN_TIERS[tier];
+	return multiAgentTokenLimit(tier, shared === "flash-high" ? shared : shared === "legacy");
+}
+
 function validateOptions(options: BudgetGatewayOptions): void {
+	if (
+		options.multiAgentTokenBudget === "flash-high" &&
+		(options.limits.tier !== "premium" || options.allowedModel !== "deepseek-flash")
+	)
+		throw new Error("GATEWAY_BUDGET_TIER_INVALID");
 	if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/u.test(options.runId)) throw new Error("GATEWAY_RUN_ID_INVALID");
 	if (!isBudgetGatewayUpstreamAllowed(options.upstreamBaseUrl)) {
 		throw new Error("GATEWAY_UPSTREAM_NOT_ALLOWED");
@@ -1452,7 +1462,7 @@ function validateOptions(options: BudgetGatewayOptions): void {
 		tier !== undefined &&
 		(!Object.hasOwn(TASK_TOKEN_TIERS, tier) ||
 			(options.multiAgentTokenBudget
-				? multiAgentTokenLimit(tier, options.multiAgentTokenBudget === "legacy") !== numericLimits.maxTotalTokens
+				? gatewayTokenLimit(tier, options.multiAgentTokenBudget) !== numericLimits.maxTotalTokens
 				: TASK_TOKEN_TIERS[tier] !== numericLimits.maxTotalTokens &&
 					LEGACY_TASK_TOKEN_TIERS[tier] !== numericLimits.maxTotalTokens))
 	)

@@ -16,7 +16,7 @@ import { TaskError } from "./errors.ts";
 import { registerScopedTaskReaderBroker } from "./reader.ts";
 import { createCheckpoint, recoveryPreflight } from "./recovery.ts";
 import { branchLeaf, TaskRuntime } from "./runtime.ts";
-import { ownsModelPlan, progressLedger, registerTaskV2, TASK_V2_TOOL } from "./v2.ts";
+import { ownsModelPlan, type ProductIntent, type ProductTurnControl, progressLedger, registerTaskV2, TASK_V2_TOOL } from "./v2.ts";
 import { taskText, taskView } from "./view.ts";
 
 export interface TaskManagerExtensionOptions {
@@ -24,6 +24,8 @@ export interface TaskManagerExtensionOptions {
 	initialBinding?: { taskId: string; stepId: string };
 	planReflection?: boolean | "review-only";
 	product?: {
+		intent: ProductIntent;
+		turnControl?: ProductTurnControl;
 		onReview?: () => void;
 		onProgress?: (message: string) => void;
 		taskId: string;
@@ -163,6 +165,7 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 										taskId: result.taskId,
 										status: result.task?.task.status,
 										blocked: result.blocked,
+										dispute: result.dispute,
 										workspace: result.workspace,
 										steps: result.task?.steps.map((s) => [taskText(s.title), s.status, s.verificationStatus]),
 										tests: result.suites.map((s) => ({
@@ -184,6 +187,7 @@ function registerTaskManagerExtension(pi: ExtensionAPI, options: TaskManagerExte
 										costUsd: result.budget.actualCostUsd,
 										requests: result.budget.requestsStarted,
 										tokens: result.budget.actualTotalTokens,
+										...(request.intent === "feature" && { structureVerification: "not_run" }),
 										changes: result.changes.map((c) => c.path),
 										summary: completed
 											? taskText(result.answer, 1500)

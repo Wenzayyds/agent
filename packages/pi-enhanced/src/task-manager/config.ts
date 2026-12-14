@@ -5,6 +5,7 @@ export interface TaskManagerConfig {
 	mode?: "off" | "v1" | "v2";
 	hostV2Writes?: boolean;
 	multiAgentTokenBudget?: boolean;
+	modelProfile?: "flash-high";
 	enabled: boolean;
 	modelPlanTool: boolean;
 	contextSummary: boolean;
@@ -65,7 +66,10 @@ export function loadTaskManagerConfig(options: {
 			"controlledFiles",
 		]);
 		// Only the trusted host can select the shared Code/Test token allowance.
-		if (path === paths.global) allowed.add("multiAgentTokenBudget");
+		if (path === paths.global) {
+			allowed.add("multiAgentTokenBudget");
+			allowed.add("modelProfile");
+		}
 		const unknown = Object.keys(value).find((key) => !allowed.has(key));
 		if (unknown) {
 			errors.push(`${path}: unknown task-manager field "${unknown}"`);
@@ -83,6 +87,8 @@ export function loadTaskManagerConfig(options: {
 		}
 		if (
 			typeof candidate.modelPlanTool !== "boolean" ||
+			(candidate.modelProfile !== undefined &&
+				(candidate.modelProfile !== "flash-high" || candidate.multiAgentTokenBudget !== true)) ||
 			(candidate.multiAgentTokenBudget !== undefined && typeof candidate.multiAgentTokenBudget !== "boolean") ||
 			typeof candidate.contextSummary !== "boolean" ||
 			!integer(candidate.maximumTasks, 1, 2_000) ||

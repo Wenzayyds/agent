@@ -27,9 +27,226 @@ async function checkDraft(source: string, implementation = "def echo(x): return 
 	}
 }
 
+it.skipIf(!image)("tests a public contract across independent helper names and iterable types", async () => {
+	const draft = `from calc import settle
+def test_settle():
+    assert settle([5, 3, 1], 3) == [1, 2, 3]
+    assert settle([10000000000000000001], 0) == [10000000000000000001]
+`;
+	// Spend credit on the first item only when its index is below the expiry index.
+	const implementation = (helper: string, values: string) =>
+		`def ${helper}(xs): return ${values}
+def settle(xs, expiry):
+    return sorted(v - 3 if i == 0 and i < expiry else v for i, v in enumerate(${helper}(xs)) if v > 0)
+`;
+	const a = implementation("amounts", "list(xs)");
+	const b = implementation("entries", "(x for x in xs)");
+	for (const correct of [a, b]) expect((await checkDraft(draft, correct)).result.status).toBe("passed");
+	expect((await checkDraft(draft, b.replace("i < expiry", "i <= expiry"))).result.status).toBe("failed");
+}, 45000);
+
+it.skipIf(!image)("does not import a project or issue a receipt in static preflight", async () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-source-only-"));
+	try {
+		const target = "test_generated.py";
+		writeFileSync(join(root, "calc.py"), "raise RuntimeError('never import this')\n");
+		writeFileSync(join(root, target), "from calc import echo\ndef test_value(): assert echo(2)==2\n");
+		const policy = { image: image!, files: ["calc.py", target], tests: [target] };
+		const check = createPytestExecutor(sandboxConfigForTesting({ workspace: root }), policy, false, true, true, [target], true);
+		let receipt = false;
+		const result = await check([target], undefined, () => { receipt = true; });
+		expect(result).toMatchObject({ status: "skipped", exitCode: 0, passed: null, failed: null });
+		expect(receipt).toBe(false);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+}, 30000);
+
+it.skipIf(!image)("checks guarded containers, nested independence and literal expectations in Docker", async () => {
+	const draft = `"""Public API tests."""
+import pytest
+import calc
+from calc import echo
+@pytest.mark.parametrize("value, expected", [(True,True),(False,False),(None,None)])
+def test_flags(value, expected):
+    assert echo(value) is expected
+def test_sequence():
+    expected = [1, 2]
+    result = list(echo((1, 2)))
+    assert len(result) == len(expected)
+    assert result == expected
+    assert calc.LABELS[0] == "ready"
+def test_copy():
+    data = {"a": {"b": [1]}}
+    result = echo(data)
+    assert result == {"a": {"b": [1]}}
+    assert result["a"] is not data["a"]
+    nested = result["a"]["b"]
+    assert type(nested) is list
+    nested.append(3)
+    assert data == {"a": {"b": [1]}}
+`;
+	const correct = "import copy\nLABELS = ['ready']\ndef echo(x): return copy.deepcopy(x)\n";
+	expect((await checkDraft(draft, correct)).result).toMatchObject({ status: "passed", passed: 5 });
+	expect((await checkDraft(draft, correct.replace("copy.deepcopy", "copy.copy"))).result).toMatchObject({ status: "failed", failed: 1 });
+}, 45000);
+
+it.skipIf(!image)("materializes a returned iterator and requires independent proof of unchanged copy inputs", async () => {
+	const draft = imports + `def test_iter():
+    stream = echo((1, 2))
+    result = list(stream)
+    assert result == [1, 2]
+def test_copy():
+    data = {"values": [1]}
+    result = echo(data)
+    assert result == data
+    assert result is not data
+    nested = result["values"]
+    assert type(nested) is list
+    nested.append(2)
+    assert data == {"values": [1]}
+`;
+	const impl = "import copy\ndef echo(x): return iter(x) if type(x) is tuple else copy.deepcopy(x)\n";
+	expect((await checkDraft(draft, impl)).result).toMatchObject({ status: "passed", passed: 2 });
+	expect((await checkDraft(draft, impl.replace("copy.deepcopy", "copy.copy"))).result).toMatchObject({status:"failed",failed:1});
+	const weak = imports + "def test_copy():\n    data = [1]\n    result = echo(data)\n    assert result is not data\n    assert result == data\n";
+	expect((await checkDraft(weak)).result.status).toBe("unsupported");
+}, 45000);
+
+it.skipIf(!image)("denies unsafe container calls and unsupported expectations before collection", async () => {
+	for (const statement of [
+		"nested = out[0]\n    nested.append(1)",
+		"out[0].append(1)",
+		"assert out[0] is not data[1]",
+		"assert len(out) == len(out)",
+		"assert out is data",
+		"assert out == data",
+		"assert len(out) == len(open('private'))",
+	]) {
+		const draft = imports + "def test_copy():\n    data = [[1], [2]]\n    out = echo(data)\n    assert out == [[1], [2]]\n    " + statement + "\n";
+		expect((await checkDraft(draft)).result.status, statement).toBe("unsupported");
+	}
+	const bad = await checkDraft(imports + "@pytest.mark.parametrize('request', [1])\ndef test_bad(request): assert echo(request)==1\n");
+	expect(bad.result.output).toContain("RESERVED_PARAMETER");
+}, 60000);
+
 const rows = (label: string, n: number) =>
 	`@pytest.mark.parametrize("${label}", ${JSON.stringify(Array.from({ length: n }, (_, i) => i))})\n`;
 const imports = "import pytest\nfrom calc import echo\n";
+it.skipIf(!image)("collects literal tuple and list parameter names with the same expanded limit", async () => {
+	const draft = imports + `@pytest.mark.parametrize(("x", "expected"), [(1, 1), (2, 2)])
+@pytest.mark.parametrize(["y"], [(3,), (4,)])
+def test_tuple(x, expected, y):
+    assert echo([x, y]) == [expected, y]
+`;
+	expect((await checkDraft(draft)).result).toMatchObject({ status: "passed", passed: 4 });
+	const extra = draft.replace("[(3,), (4,)]", JSON.stringify(Array.from({ length: 17 }, (_, i) => [i])));
+	const overflow = await checkDraft(extra, "raise RuntimeError('must not import')\n");
+	expect(overflow.result.status).toBe("unsupported");
+	expect(overflow.result.output).toContain("STATIC GENERATED_CASE_LIMIT 34");
+	for (const invalid of ['("x", "x")', '("x", echo("expected"))', '("x",)', '("x", "request")']) {
+		const rejected = await checkDraft(draft.replace('("x", "expected")', invalid));
+		expect(rejected.result.status, invalid).toBe("unsupported");
+	}
+}, 45000);
+it.skipIf(!image)("allows auxiliary checks on literal dictionary keys and nested output locals", async () => {
+	const draft = imports + `def test_tags():
+    data = {"tags": ["a"]}
+    result = echo(data)
+    assert result == {"tags": ["a"]}
+    assert "old" not in result
+    tags = result["tags"]
+    assert type(tags) is list
+    assert tags == ["a"]
+    tags.append("b")
+    assert data == {"tags": ["a"]}
+`;
+	const correct = "import copy\ndef echo(x): return copy.deepcopy(x)\n";
+	expect((await checkDraft(draft, correct)).result.status).toBe("passed");
+	expect((await checkDraft(draft)).result).toMatchObject({ status: "failed", assertionFailuresOnly: true });
+	for (const check of [
+		'assert "old" not in result',
+		'assert "old" not in data',
+		'tags = result["tags"]\n    assert tags == ["a"]',
+		'assert result == {"tags": ["a"]}\n    assert open("x") not in result',
+	]) {
+		const weak = imports + 'def test_bad():\n    data = {"tags": ["a"]}\n    result = echo(data)\n    ' + check + "\n";
+		expect((await checkDraft(weak)).result.status, check).toBe("unsupported");
+	}
+}, 45000);
+it.skipIf(!image)("requires the exact returned component to have independent content and identity", async () => {
+	const draft = imports + `def test_stock():
+    stock = {"a": 2}
+    result = echo(stock)
+    assert result[1] is not stock
+    assert result[1] == {"a": 2}
+`;
+	expect((await checkDraft(draft, "def echo(x): return (0, x.copy())\n")).result.status).toBe("passed");
+	expect((await checkDraft(draft, "def echo(x): return (0, x)\n")).result).toMatchObject({
+		status: "failed", failed: 1, assertionFailuresOnly: true,
+	});
+	for (const assertion of ['result[0] == {"a": 2}', "result[1] == stock", 'result[1]["a"] == 2']) {
+		const weak = draft.replace('result[1] == {"a": 2}', assertion);
+		expect((await checkDraft(weak)).result.status, assertion).toBe("unsupported");
+	}
+}, 45000);
+it.skipIf(!image)("checks exact builtin result types alongside independent value assertions", async () => {
+	const draft = imports + `def test_integer():
+    result = echo(1)
+    assert type(result) is int
+    assert result == 1
+def test_index():
+    result = echo([[1]])
+    assert type(result[0]) is list
+    assert type(result[0][0]) is int
+    assert result == [[1]]
+`;
+	expect((await checkDraft(draft)).result).toMatchObject({ status: "passed", passed: 2 });
+	const wrong = await checkDraft(draft, "def echo(x): return True if x == 1 else [[True]]\n");
+	expect(wrong.result).toMatchObject({ status: "failed", failed: 2, assertionFailuresOnly: true });
+}, 30000);
+it.skipIf(!image)("keeps type guards auxiliary and rejects shadowing, mutation and computed indices", async () => {
+	for (const body of [
+		"assert type(result) is list",
+		"int = 1\n    assert type(result[0]) is int\n    assert result == [1]",
+		"assert type(result[echo(0)]) is int\n    assert result == [1]",
+		"assert type(result) is int\n    result.append(2)\n    assert result == [1, 2]",
+		"calc.LABELS[0] = 'x'\n    assert result == [1]",
+	]) {
+		const draft = imports + "import calc\ndef test_bad():\n    result = echo([1])\n    " + body + "\n";
+		expect((await checkDraft(draft)).result.status, body).toBe("unsupported");
+	}
+}, 60000);
+it.skipIf(!image)("checks singleton results and independent copies with meaningful content", async () => {
+	const draft = imports + `def test_results():
+    assert echo(None) is None
+    flag = echo(True)
+    assert flag is True
+    assert echo(False) is False
+def test_copy():
+    items = [2]
+    result = echo(items)
+    assert result is not items
+    assert result == [2]
+`;
+	const correct = await checkDraft(draft, "def echo(x): return x.copy() if isinstance(x, list) else x\n");
+	expect(correct.result).toMatchObject({ status: "passed", passed: 2 });
+	const wrong = await checkDraft(draft, "def echo(x): return int(x) if isinstance(x, bool) else x\n");
+	expect(wrong.result).toMatchObject({ status: "failed", failed: 2, assertionFailuresOnly: true });
+}, 30000);
+it.skipIf(!image)("rejects identity alone or unrelated to the observed input", async () => {
+	for (const body of [
+		"assert out is not items",
+		"assert out is not other\n    assert out == [1]",
+		"assert out is not items\n    assert items == [1]",
+		"assert out is not items\n    assert out[0] == 1",
+		"assert out is 1",
+		"assert items is not other\n    assert out == [1]",
+	]) {
+		const invalid = await checkDraft(imports + "def test_copy():\n    items = [1]\n    other = [2]\n    out = echo(items)\n    " + body + "\n");
+		expect(invalid.result.status, body).toBe("unsupported");
+	}
+}, 60000);
 it.skipIf(!image)("counts single rows, stacked products and plain tests without dropping any case", async () => {
 	const draft = imports + rows("n", 3) + "def test_single(n): assert echo(n)==n\n" +
 		rows("x", 4) + rows("y", 7) + "def test_pair(x,y): assert echo([x,y])==[x,y]\n" +

@@ -14,6 +14,7 @@ import { closeRole, createRoleIdentity, openRole } from "../multi-local/roles.ts
 import { loadSuiteData, saveSuiteData } from "../multi-local/suite-checkpoint.ts";
 import { planSuite, prepareSuite, type SuitePreparation } from "../multi-local/suite-preparation.ts";
 import { createTestExecution } from "../multi-local/test-execution.ts";
+import { contractReviewPrompt, parseContractReview } from "../multi-local/test-generation.ts";
 import { discoverTestSource, isMultiAgentPytestPolicy } from "../multi-local/test-source.ts";
 import { removeRunContainers } from "../sandbox/cleanup.ts";
 import { assertSandboxWorkspaceIdentity, loadSandboxConfig } from "../sandbox/config.ts";
@@ -33,6 +34,7 @@ import {
 } from "../shared/budget-gateway.ts";
 import { loadTaskBudget } from "../shared/config.ts";
 import {
+	FLASH_HIGH_DEFAULTS,
 	MULTI_AGENT_OUTPUT_TOKENS,
 	MULTI_AGENT_REQUEST_LIMITS,
 	multiAgentTokenLimit,
@@ -46,7 +48,7 @@ import { createCheckpoint, workspaceFingerprint } from "./recovery.ts";
 import { digestToolInput, type TaskRuntime } from "./runtime.ts";
 import { TaskService } from "./service.ts";
 import { ownsModelPlan } from "./v2.ts";
-import { announcePlan, taskView } from "./view.ts";
+import { announcePlan, hasUnfrozenPreparation, taskView } from "./view.ts";
 
 const newFilePlaceholder = "# Implement here\n";
 const paths = z.array(z.string().min(1).max(180)).max(128);
@@ -90,10 +92,30 @@ export function productSettings(agentDir: string, cwd: string, baseUrl: string) 
 		loadRoleModelOverrides(agentDir),
 	);
 	const host = { agentDir, cwd, projectTrusted: false };
-	const settings = loadTaskBudget(host);
-	const shared = loadTaskManagerConfig(host).config.multiAgentTokenBudget;
+	const { multiAgentTokenBudget: shared, modelProfile } = loadTaskManagerConfig(host).config;
+	const settings = loadTaskBudget(host, modelProfile ? FLASH_HIGH_DEFAULTS : undefined);
+	if (
+		modelProfile &&
+		(settings.tier !== "premium" ||
+			!shared ||
+			[models.code, models.test].some(
+				(m) =>
+					m.modelId !== "deepseek-flash" ||
+					m.pricing.inputUsdPerMillion < 0.3 ||
+					m.pricing.outputUsdPerMillion < 1.2,
+			))
+	)
+		throw Error("TASK_FLASH_PROFILE_INVALID");
 	// Bind the opt-in limit to CLI approval and checkpoint authority. Keep old approvals unchanged.
-	const budget = { ...settings, ...(shared && { maxTotalTokens: multiAgentTokenLimit(settings.tier) }) };
+	const budget = {
+		...settings,
+		...(shared && { maxTotalTokens: multiAgentTokenLimit(settings.tier, modelProfile) }),
+		...(modelProfile && {
+			modelProfile,
+			requestTimeoutMs: Math.min(120_000, settings.timeoutMs),
+			outputTokensByStage: { ...MULTI_AGENT_OUTPUT_TOKENS, final: 4096 },
+		}),
+	};
 	return { models, budget };
 }
 function productSandbox(workspace: string, taskId: string, image?: string) {
@@ -379,12 +401,13 @@ export async function runProductTask(input: ProductTaskOptions) {
 		bootstrap.close();
 	}
 	const { code, test } = models;
+	const stageLimits = budget.outputTokensByStage ?? MULTI_AGENT_OUTPUT_TOKENS;
 	const permits = new Map<string, GatewayDispatchCheck>(),
 		policies = new Map<string, GatewayRequestBudgetPolicy>();
 	const hostToken = randomUUID();
 	const gateway = await startBudgetGateway({
 		runId: taskId,
-		multiAgentTokenBudget: budget.maxTotalTokens !== undefined,
+		multiAgentTokenBudget: budget.modelProfile ?? budget.maxTotalTokens !== undefined,
 		upstreamBaseUrl: models.upstreamBaseUrl,
 		upstreamApiKey: options.provider.apiKey,
 		allowedModel: code.modelId,
@@ -401,7 +424,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 			minOutputTokensPerRequest: Math.min(128, budget.maxOutputTokensPerRequest),
 			maxConcurrency: 1,
 			maxRequestBytes: 96000,
-			requestTimeoutMs: Math.min(20000, budget.timeoutMs),
+			requestTimeoutMs: budget.requestTimeoutMs ?? Math.min(20000, budget.timeoutMs),
 		},
 		runDeadlineAt: identity.deadline,
 		guardedClientRetry: true,
@@ -439,6 +462,8 @@ export async function runProductTask(input: ProductTaskOptions) {
 	};
 	let lastTestError: string | undefined;
 	let preparationStop: string | undefined;
+	let progressStop: string | undefined;
+	let preparingDraft = false;
 	let ready = false;
 	let startupError: unknown;
 	const suites = new Map<string, FrozenTestSuite>();
@@ -541,6 +566,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 		permitPolicies: policies,
 		assertActive: active,
 		disableRetries: true,
+		modelProfile: budget.modelProfile,
 		canRead: (path: string) => policy.files.includes(path),
 		task: () => null,
 		finishWrite: () => {},
@@ -571,7 +597,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 				const reason =
 					denial && denial.requestSequence !== previousDenial ? denial.code : "TASK_RESPONSE_INCOMPLETE";
 				if (status.lastError || reason !== "TASK_RESPONSE_INCOMPLETE") throw Error(status.lastError ?? reason);
-				if (preparationStop) throw Error(preparationStop);
+				if (preparationStop || progressStop) throw Error(preparationStop ?? progressStop);
 				if (outcome?.modelStopReason === "length" && outcome.requestSequence > before.requestsStarted)
 					throw Error(session === main ? "TASK_CODE_OUTPUT_TRUNCATED" : "TASK_TEST_OUTPUT_TRUNCATED");
 				throw Error(reason);
@@ -656,6 +682,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 		const previous = gateway.status().requestsStarted;
 		const save = (next: SuitePreparation, event: string) => {
 			state = next;
+			preparingDraft = true;
 			const checkpoint = saveSuiteData(directory, { state, initial, stepId: step.stepId, taskId });
 			s.provider.recordPreparation(taskId, {
 				event,
@@ -665,7 +692,16 @@ export async function runProductTask(input: ProductTaskOptions) {
 				spentMs: state.spentMs ?? 0,
 			});
 		};
+		const checkGeneration = () => {
+			assertOriginal();
+			if (gateway.status().requestsStarted - previous >= state.generationLimit) throw Error("TASK_GENERATION_LIMIT");
+		};
 		const prepared = await prepareSuite({
+			onDraftIssue: (issue) => {
+				const detail =
+					issue.code === "MA4_GENERATED_SOURCE_REJECTED" ? `第 ${issue.line} 行 ${issue.rule}` : issue.stage;
+				input.onProgress?.(`测试草稿被拒绝 ${issue.code}，${detail}，剩余修订 ${issue.remainingRevisions} 次。`);
+			},
 			onCaseLimit: (count, limit) =>
 				input.onProgress?.(`测试草稿被拒绝，参数化展开后有 ${count} 项，单文件上限为 ${limit} 项。`),
 			state,
@@ -677,17 +713,14 @@ export async function runProductTask(input: ProductTaskOptions) {
 			sandbox,
 			sourceFiles: editFiles,
 			signal: cancel,
-			goal: goal + "\nStep: " + step.title + "\nExpected: " + step.expectedOutcome,
+			goal,
+			// A plan is a proposal. Never turn a model's predicted outcome into the test oracle.
+			...(plan.steps.length > 1 && { stepScope: step.title }),
 			assertOriginal,
 			testContext: true,
 			ask: async (message) => {
 				assertOriginal();
 				const stage = state.attempt === 1 ? "generation" : "revision";
-				const check = () => {
-					assertOriginal();
-					if (gateway.status().requestsStarted - previous >= state.generationLimit)
-						throw Error("TASK_GENERATION_LIMIT");
-				};
 				const draft = state.revisionDraft;
 				const session = await openRole({
 					...common,
@@ -697,20 +730,20 @@ export async function runProductTask(input: ProductTaskOptions) {
 					reads: [...policy.files, ...(draft ? [draft.path] : [])],
 					edits: [],
 					testPhase: "generate",
-					testContext: { stage, prompt: message, draftHash: draft?.replyHash },
+					testContext: { stage, prompt: message, draftHash: draft?.replyHash, sourceFiles: editFiles },
 					checkTestSources: assertOriginal,
 					canRead: (path) =>
 						policy.files.includes(path) ||
 						(!!draft &&
 							path === draft.path &&
 							createHash("sha256").update(readSnapshotFile(workspace, path)).digest("hex") === draft.replyHash),
-					assertBudget: check,
+					assertBudget: checkGeneration,
 					recoverTruncation: () => {
-						check();
+						checkGeneration();
 						return recoverTruncation("test");
 					},
 					startWrite: () => false,
-					outputPolicy: () => stageOutputPolicy(stage, MULTI_AGENT_OUTPUT_TOKENS, gateway.status(), code, true),
+					outputPolicy: () => stageOutputPolicy(stage, stageLimits, gateway.status(), code, true),
 				});
 				try {
 					return await prompt(session, message, cancel);
@@ -752,11 +785,71 @@ export async function runProductTask(input: ProductTaskOptions) {
 		input.onProgress?.(
 			"测试已冻结 " + target + "，基线通过 " + suite.baseline.passed + "，失败 " + suite.baseline.failed,
 		);
+		preparingDraft = false;
 		return prepared;
 	}
+	async function reviewDispute(suite: FrozenTestSuite, cancel: AbortSignal) {
+		// The failure receipt is already recorded. Review can only add advice.
+		const generated = suite.files.find((f) => f.source === "generated");
+		if (!generated) throw Error("TASK_STALE_SUITE");
+		const status = gateway.status();
+		const before = status.requestsStarted;
+		const policy = stageOutputPolicy("diagnosis", stageLimits, status, code, true);
+		// An optional opinion cannot consume the calls reserved for repair and delivery.
+		if (before + 1 + (policy.future?.length ?? 0) > status.limits.maxRequests)
+			throw Error("GATEWAY_FUTURE_REQUEST_BUDGET");
+		const initial = version();
+		const check = () => {
+			cancel.throwIfAborted();
+			active();
+			assertOriginalSupport();
+			if (version() !== initial || !live(suite)) throw Error("TASK_STALE_SUITE");
+		};
+		check();
+		const message = contractReviewPrompt(goal, generated.content);
+		const session = await openRole({
+			...common,
+			identity: createRoleIdentity(workspace, directory, "test"),
+			modelId: test.modelId,
+			capabilities: test,
+			reads: [],
+			edits: [],
+			testPhase: "review",
+			testContext: { stage: "diagnosis", prompt: message },
+			checkTestSources: check,
+			canRead: () => false,
+			startWrite: () => false,
+			assertBudget: () => {
+				check();
+				if (before !== gateway.status().requestsStarted) throw Error("MA4_REVIEW_LIMIT");
+			},
+			outputPolicy: () => policy,
+		});
+		try {
+			input.onProgress?.("正在独立复核有争议的冻结测试");
+			const reply = await prompt(session, message, cancel);
+			check();
+			return parseContractReview(reply);
+		} finally {
+			await closeRole(session);
+		}
+	}
+	let dispute:
+		| {
+				suiteHash: string;
+				nodeHash: string;
+				diagnostic?: string;
+				failedAttempts: number;
+				review?: ReturnType<typeof parseContractReview>;
+				expected?: string;
+				actual?: string;
+		  }
+		| undefined;
+	// Compare only consecutive authenticated failures on distinct source versions.
+	let priorFailure: { signature: string; revision: string } | undefined;
 	async function execute(id: string, cancel: AbortSignal) {
 		const { s, plan, step } = owned();
-		if (preparationStop) throw Error(preparationStop);
+		if (preparationStop || progressStop) throw Error(preparationStop ?? progressStop);
 		assertOriginalSupport();
 		if (
 			!s.provider
@@ -785,6 +878,21 @@ export async function runProductTask(input: ProductTaskOptions) {
 					failedNodes: suite.failToPass.slice(0, 8),
 					preexisting: suite.preexistingFailures.length,
 				};
+		}
+		// A green compatibility baseline alone cannot deliver an unchanged feature.
+		// Keep it frozen for the actual edit, without issuing a completion receipt.
+		if (
+			options.intent === "feature" &&
+			plan.steps.every((x) => x.stepId === step.stepId || x.status === "completed") &&
+			editFiles.every((f) => readSnapshotFile(workspace, f).equals(original.get(f)!))
+		) {
+			return {
+				stage: "baseline",
+				status: suite.baseline.status,
+				passed: suite.baseline.passed,
+				failed: suite.baseline.failed,
+				next: "Baseline only. Implement the requested change, then run_tests again.",
+			};
 		}
 		const sink = runtime?.openPytestAttempt(workspace, id);
 		if (!sink || sink.target !== suite.policy.tests[0]) throw Error("TASK_ATTEMPT_MISMATCH");
@@ -884,6 +992,49 @@ export async function runProductTask(input: ProductTaskOptions) {
 			}
 		}
 		sink.record(receipt, suite.policy.tests);
+		const comparison = result.comparison;
+		const failed = Object.keys(comparison?.failures ?? {});
+		if (
+			result.failureKind === "assertion" &&
+			comparison?.complete &&
+			failed.length &&
+			failed.every(
+				(node) =>
+					comparison.assertionNodes?.includes(node) &&
+					suite.files.some((f) => f.source === "generated" && node.startsWith(f.path + "::")),
+			)
+		) {
+			const signature = digest([step.stepId, suite.suiteId, comparison.failures, result.diagnostic]);
+			if (priorFailure?.signature === signature && priorFailure.revision !== result.workspaceRevision) {
+				progressStop = "TASK_TEST_DISPUTE";
+				// Only publicPytestDiagnostic's allowlisted scalar values can leave
+				// the workspace. Pytest parameter IDs may contain private inputs.
+				const values = / assert (-?\d{1,4}|True|False|None) (?:==|is) (-?\d{1,4}|True|False|None)$/u.exec(
+					result.diagnostic ?? "",
+				);
+				dispute = {
+					suiteHash: suite.suiteId,
+					nodeHash: digest(failed.sort()),
+					diagnostic: result.diagnostic,
+					failedAttempts: 2,
+					...(values && { actual: values[1], expected: values[2] }),
+				};
+				input.onProgress?.(
+					"两次修改后相同断言仍失败，保留冻结测试并暂停审查 " + (result.diagnostic ?? suite.suiteId),
+				);
+				try {
+					dispute.review = await reviewDispute(suite, cancel);
+					input.onProgress?.("争议复核意见 " + dispute.review.decision + "，原断言失败记录保留。");
+				} catch (error) {
+					cancel.throwIfAborted();
+					active();
+					const reason = error instanceof Error && /^[A-Z0-9_]+$/.test(error.message)
+						? error.message : "MA4_REVIEW_INVALID";
+					input.onProgress?.("争议复核未完成 " + reason + "，保留原失败记录。");
+				}
+			}
+			priorFailure = { signature, revision: result.workspaceRevision };
+		} else priorFailure = undefined;
 		input.onProgress?.("本次 pytest " + receipt.status + "，通过 " + receipt.passed + "，失败 " + receipt.failed);
 		return {
 			status: receipt.status,
@@ -897,9 +1048,21 @@ export async function runProductTask(input: ProductTaskOptions) {
 	const manager = createTaskManagerExtension({
 		agentDir,
 		product: {
+			intent: options.intent ?? "bug",
 			taskId,
 			files: policy.files,
 			onProgress: input.onProgress,
+			turnControl: {
+				observe: () => ({
+					version: version(),
+					remaining: budget.maxRequests - gateway.status().requestsStarted,
+					error: lastTestError,
+				}),
+				pause: (reason) => {
+					progressStop ??= reason;
+					input.onProgress?.("当前节点尚未完成，暂停并保存检查点 " + reason);
+				},
+			},
 			onReview: () => {
 				reviewing = true;
 			},
@@ -986,6 +1149,16 @@ export async function runProductTask(input: ProductTaskOptions) {
 						workspaceFingerprint(workspace, policy.files) !== check.workspaceFingerprint
 					)
 						throw Error("TASK_RESUME_STALE");
+					const events = s.provider.modelPlanEvents(taskId);
+					if (hasUnfrozenPreparation(prior, events)) {
+						const reason = events.findLast(
+							(e) => e.type === "v2_blocked" && e.data.revision === prior.task.revision,
+						)?.data.reason;
+						input.onProgress?.(
+							"未冻结测试，需人工审查 " + (reason ?? "TASK_INTERRUPTED_PREPARATION_REVIEW_REQUIRED"),
+						);
+						throw Error("TASK_INTERRUPTED_PREPARATION_REVIEW_REQUIRED");
+					}
 					for (const step of prior.steps) {
 						const rule = step.validation;
 						if (rule?.kind !== "pytest") continue;
@@ -1062,11 +1235,22 @@ export async function runProductTask(input: ProductTaskOptions) {
 								const futureBudget = reason.startsWith("GATEWAY_FUTURE_");
 								if (
 									futureBudget ||
+									(preparingDraft && !signal.aborted) ||
 									reason === "MA4_GENERATED_CASE_LIMIT" ||
 									reason === "TASK_TEST_OUTPUT_TRUNCATED" ||
 									reason === "TASK_INTERRUPTED_PREPARATION_REVIEW_REQUIRED"
 								) {
 									preparationStop ??= reason;
+									const denial = gateway.status().denials.at(-1);
+									const detail = denial?.reservationDiagnostics;
+									if (
+										reason === "GATEWAY_FUTURE_REQUEST_BUDGET" &&
+										denial?.code === reason &&
+										detail?.futureReservedRequests !== undefined
+									)
+										input.onProgress?.(
+											`${detail.stage} 阶段连同后续预留需要 ${1 + detail.futureReservedRequests} 次请求，剩余 ${budget.maxRequests - denial.requestsStarted} 次。`,
+										);
 									input.onProgress?.(
 										`测试准备中断 ${reason}，${futureBudget ? "无法为后续阶段预留预算，" : ""}未冻结测试。请审查任务记录，重复调用 run_tests 无法恢复。`,
 									);
@@ -1081,14 +1265,14 @@ export async function runProductTask(input: ProductTaskOptions) {
 			},
 			assertBudget: () => {
 				active();
-				if (preparationStop) throw Error(preparationStop);
+				if (preparationStop || progressStop) throw Error(preparationStop ?? progressStop);
 			},
 			recoverTruncation: () => recoverTruncation("code"),
 			startWrite: (toolCallId, input) => {
 				try {
 					const { s, step } = owned();
 					assertOriginalSupport();
-					if (busy || preparationStop) return false;
+					if (busy || preparationStop || progressStop) return false;
 					const attempts = s.provider.getAttempts(taskId);
 					const attempt = attempts.find((a) => a.toolCallId === toolCallId);
 					if (
@@ -1114,7 +1298,7 @@ export async function runProductTask(input: ProductTaskOptions) {
 				}
 			},
 			outputPolicy: () =>
-				stageOutputPolicy(reviewing ? "final" : "edit", MULTI_AGENT_OUTPUT_TOKENS, gateway.status(), code, false),
+				stageOutputPolicy(reviewing ? "final" : "edit", stageLimits, gateway.status(), code, false),
 		});
 		if (startupError) throw startupError;
 		if (
@@ -1189,7 +1373,13 @@ export async function runProductTask(input: ProductTaskOptions) {
 		}
 		const status = gateway.status();
 		if (task && ["draft", "running", "paused"].includes(task.task.status)) {
-			const reason = status.lastError ?? blocked ?? lastTestError;
+			const reason =
+				status.lastError ??
+				blocked ??
+				preparationStop ??
+				progressStop ??
+				lastTestError ??
+				(task.task.status === "running" ? "TASK_INCOMPLETE_STEP" : undefined);
 			// Shorter input cannot make the minimum number of remaining requests fit.
 			const budgetStop = reason && (isHardBudgetStop(reason) || reason === "GATEWAY_FUTURE_REQUEST_BUDGET");
 			if (budgetStop || status.requestsStarted >= budget.maxRequests || Date.now() >= identity.deadline) {
@@ -1201,12 +1391,31 @@ export async function runProductTask(input: ProductTaskOptions) {
 				store.finishBudgetRun(taskId, blocked, checkpoint);
 			} else {
 				blocked = reason;
-				if (reason) store.recordBlock(taskId, task.task.revision, reason);
-				checkpoint(task);
+				store.transaction(() => {
+					let current = managerService.get(taskId)!;
+					if (reason && current.task.status === "running") {
+						store.markOpenAttemptsForReconciliation(Date.now(), taskId);
+						current = managerService.get(taskId)!;
+						if (current.task.status === "running")
+							current = managerService.transitionTask(taskId, current.task.revision, "paused", "host:product");
+					}
+					if (reason) store.recordBlock(taskId, current.task.revision, reason);
+					checkpoint(current);
+				});
 			}
 			task = managerService.get(taskId);
 		}
-		return { taskId, workspace, changes, suites: [...suites.values()], task, budget: status, answer, blocked };
+		return {
+			taskId,
+			workspace,
+			changes,
+			suites: [...suites.values()],
+			task,
+			budget: status,
+			answer,
+			blocked,
+			dispute,
+		};
 	} finally {
 		try {
 			if (main) await closeRole(main);

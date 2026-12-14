@@ -8,6 +8,8 @@ import { createHarness, createTestUiContext } from "../../../coding-agent/test/s
 import taskManager from "../../extensions/task-manager.ts";
 import { createTaskStorageScope, TaskProvider } from "../../src/task-manager/provider.ts";
 import { createProjectScope } from "../../src/memory/project-scope.ts";
+import { taskView } from "../../src/task-manager/view.ts";
+import { TaskService } from "../../src/task-manager/service.ts";
 import { expect, it, vi } from "vitest";
 import { startStubProvider, close, textSse, toolCallSse, toolCallsSse } from "../fixtures/runner-support.ts";
 import { storedBudgetSnapshot } from "../../src/shared/budget-persistence.ts";
@@ -19,8 +21,19 @@ it
 	.each([
 		"cli",
 		"cli-feature",
+		"cli-flash-high",
+		"cli-semantic",
+		"cli-reading",
+		"cli-refactor",
+		"cli-refactor-split",
+		"cli-refactor-missing",
+		"cli-refactor-regression",
 		"cli-replan",
 		"cli-retry",
+		"cli-bug-split-existing",
+		"cli-bug-split-generated",
+		"cli-bug-split-budget",
+		"cli-independent-bugs",
 		"cli-review-budget",
 		"cli-review-overflow",
 		"cli-shared-budget",
@@ -33,15 +46,22 @@ it
 		"direct",
 		"truncated-edit",
 		"truncated-test",
+		"truncated-high",
 		"truncated-twice",
 		"truncated-cancel",
 		"preparation-budget",
 		"preparation-tokens",
 		"revision",
 		"source-policy",
+		"read-repeat",
+		"read-pages",
 		"source-overflow",
 		"case-limit",
 		"supplement",
+		"supplement-revise",
+		"supplement-denied",
+		"invalid-twice",
+		"preparation-crash",
 		"partial",
 		"missing-write",
 		"unknown-write",
@@ -51,6 +71,15 @@ it
 		"no-docker",
 		"tamper",
 		"resume",
+		"early-stop",
+		"dispute-revise",
+		"dispute-clarify",
+		"dispute-invalid",
+		"dispute-denied",
+		"progress-stop",
+		"repeat-read",
+		"dispute",
+		"no-progress",
 		"crash",
 		"feature",
 		"reuse",
@@ -67,20 +96,29 @@ it
 		mkdirSync(root);
 		const agentDir = join(parent, "agent");
 		const cli = mode.startsWith("cli");
+		const semantic = mode === "cli-semantic";
+		const dispute = mode.startsWith("dispute");
+		const high = mode === "cli-flash-high" || mode === "truncated-high";
+		const highRequests: Record<string, unknown>[] = [];
+		const refactor = mode.startsWith("cli-refactor");
+		const split = refactor && mode !== "cli-refactor";
 		const feature = mode === "feature" || mode === "cli-feature";
 		const replan = mode.includes("replan");
 		const longReview = mode === "cli-review-budget" || mode === "cli-review-overflow";
 		const shared = mode === "cli-shared-budget";
-		const retry = mode === "cli-retry" || mode === "unknown-write" || longReview || shared;
+		const splitBug = mode.startsWith("cli-bug-split-");
+		const independent = mode === "cli-independent-bugs";
+		const retry = mode === "cli-retry" || mode === "unknown-write" || longReview || shared || splitBug;
 		mkdirSync(agentDir);
 		writeFileSync(
 			join(agentDir, "pi-enhanced.json"),
 			JSON.stringify({
-				modules: { "task-manager": { mode: "v2", modelPlanTool: true, ...(shared && { multiAgentTokenBudget: true }) } },
-				budget: {
-					tier: cli && !replan && !retry ? "standard" : "premium",
+				modules: { "task-manager": { mode: "v2", modelPlanTool: true, ...((shared || high) && { multiAgentTokenBudget: true }), ...(high && {modelProfile:"flash-high"}) } },
+				budget: high ? {tier:"premium"} : {
+					tier: cli && !semantic && !replan && !retry && !independent ? "standard" : "premium",
 					...(mode.startsWith("truncated-") && { maxOutputTokensPerRequest: 2048 }),
-					maxRequests: mode === "budget" ? 2 : mode === "replan-budget" ? 5 : mode === "case-limit" ? 14 : 8,
+					maxRequests: mode === "budget" || mode === "cli-bug-split-budget" ? 2 : mode === "replan-budget" ? 5 : mode === "case-limit" || mode.startsWith("read-") ? 14 : 8,
+					...((dispute || mode === "progress-stop") && mode !== "dispute-denied" && { maxRequests: 10 }),
 					...(mode === "preparation-budget" && { maxRequests: 4 }),
 					...(mode === "preparation-tokens" && { tier: "economy" }),
 				},
@@ -88,39 +126,59 @@ it
 		);
 		const original = replan
 			? "def parse(n):\n    return abs(n)\n\ndef add_one(n):\n    return parse(n) + 1\n"
-			: "def add_one(n):\n    return n\n";
+			: "def add_one(n):\n    return n\n" + (independent ? "\ndef parse(n):\n    return abs(n)\n" : "");
 		const twoSteps = mode === "regression" || mode === "stale-plan";
-		const initial = twoSteps ? original.replace("return n", "return n + 1") : original;
+		const initial = twoSteps || refactor ? original.replace("return n", "return n + 1") : original;
 		if (feature) writeFileSync(join(root, "README.md"), "# Calculator\n");
 		else writeFileSync(join(root, "calc.py"), initial);
 		const source =
 			"import pytest\nfrom calc import add_one\n@pytest.mark.parametrize('n,y', [(1,2),(-1,0)])\ndef test_increment(n,y):\n    assert add_one(n)==y\n";
-		const reuse = mode === "reuse" || mode === "discovery";
+		const reuse = mode === "reuse" || mode === "discovery" || mode === "cli-bug-split-existing";
 		if (mode === "custom-policy") writeFileSync(join(root, "pytest.ini"), "[pytest]\npython_files = calc*.py\n");
+		const supplement = mode.startsWith("supplement");
 		const existing =
-			mode === "supplement"
+			supplement
 				? "from calc import add_one\ndef test_existing(): assert add_one(1)>0\n"
 				: mode === "partial"
 					? "from calc import add_one\ndef test_add(): assert add_one(1)==2\n"
 					: "from calc import add_one\ndef test_add(): assert add_one(1)==2\ndef test_negative(): assert add_one(-1)==0\n";
-		if (reuse || mode === "supplement" || mode === "partial") writeFileSync(join(root, "test_calc.py"), existing);
+		if (reuse || supplement || mode === "partial") writeFileSync(join(root, "test_calc.py"), existing);
 		const workspaces = new Set<string>();
 		const file = feature ? "new.py" : "calc.py";
 		let workspace = "";
 		let sequence = 0,
 			testing = 0;
 		const wire: string[] = [];
+		const reviews: Record<string, unknown>[] = [];
 		let initialTools = "";
 		const toolBytes: number[] = [];
 		const stub = await startStubProvider((body, response) => {
 			const index = ++sequence;
+			if (high) highRequests.push(body);
 			if (cli && index === 1) initialTools = JSON.stringify(body.tools);
 			if (cli) toolBytes.push(body.tools ? Buffer.byteLength(JSON.stringify(body.tools)) : 0);
 			wire.push(JSON.stringify(body.messages));
 			const call = (name: string, args: Record<string, unknown>) => toolCallSse(name, args, index + 40, 12);
+			if ((semantic || dispute) && wire.at(-1)!.includes("Review candidate pytest")) {
+				reviews.push(body);
+				const decision = mode === "dispute-revise" ? "revise" : mode === "dispute-clarify" ? "clarify" : "accept";
+				const answer = mode === "dispute-invalid" ? "incomplete" : JSON.stringify({
+					decision, reason: decision === "accept" ? "none" : decision === "clarify" ? "ambiguity" : "boundary",
+					line: decision === "revise" ? 3 : 0,
+				});
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(textSse(answer, 42, 15));
+				return;
+			}
 			const generation = JSON.stringify((body.messages as unknown[])[0]).includes("preparing a pytest suite");
 			if (generation) testing++;
-			const n = index - testing - (mode === "truncated-edit" && index > 4 ? 1 : 0);
+			if (generation && semantic) {
+				const reply = testing === 1
+					? call("read", { path: "calc.py" })
+					: textSse("```python\n" + source + "```", 60, 36);
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(reply);
+				return;
+			}
+			const n = index - testing - reviews.length - (mode === "truncated-edit" && index > 4 ? 1 : 0);
 			if (mode === "truncated-edit" && index === 4) {
 				const broken = toolCallsSse([
 					{ name: "edit", args: { path: file, edits: [{ oldText: "return n", newText: "return 999" }] } },
@@ -131,9 +189,25 @@ it
 				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(broken);
 				return;
 			}
+			if (generation && mode === "truncated-high" && testing === 1) {
+				const cut = textSse("", 51, 8192)
+					.replace('"content":""', '"reasoning_content":"private-cut"')
+					.replace('"finish_reason":"stop"', '"finish_reason":"length"')
+					.replace('"usage":{', '"usage":{"completion_tokens_details":{"reasoning_tokens":8192},');
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(cut);
+				return;
+			}
 			if (generation && (mode === "truncated-twice" || mode === "truncated-cancel" || (mode === "truncated-test" && testing === 1))) {
 				const draft = textSse("```python\ndef test_cut(", 51, 2048).replace('"finish_reason":"stop"', '"finish_reason":"length"');
 				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(draft);
+				return;
+			}
+			if (generation && mode.startsWith("read-")) {
+				const paged = mode === "read-pages";
+				const submit = testing >= 5 || wire.at(-1)!.includes("Repeated complete reads");
+				const reply = submit ? textSse("```python\n" + source + "```", 60, 36) :
+					call("read", { path: "calc.py", ...(paged ? {offset: 1 + (testing % 2), limit: 1} : {}) });
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(reply);
 				return;
 			}
 			if (generation && mode === "case-limit") {
@@ -154,7 +228,27 @@ it
 				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(reply);
 				return;
 			}
-			if (replan || retry) {
+			if (refactor && n > 1) {
+				const write = (path: string, oldText: string, newText: string) => call("edit", { path, edits: [{oldText, newText}] });
+				const extra = split ? "from ops import increment\nfrom signed import normalize\ndef test_api():\n    assert increment(3)==4\n    assert normalize(-2)==-2\n" : "";
+				const actions = split ? [
+					write("ops.py", "# Implement here", "def increment(n): return n + 1"),
+					write("signed.py", "# Implement here", mode === "cli-refactor-missing" ? "# TODO" : "def normalize(n): return n"),
+					write("calc.py", initial.trim(), mode === "cli-refactor-missing" ? initial.trim() + " # unchanged" :
+						"from ops import increment\nfrom signed import normalize\ndef add_one(n): return increment(normalize(n))" +
+						(mode === "cli-refactor-regression" ? " + 1" : "")),
+					call("run_tests", {}),
+				] : [
+					call("run_tests", {}),
+					write("calc.py", initial.trim(), "def increment(n): return n + 1\ndef add_one(n): return increment(n)"),
+					call("run_tests", {}),
+				];
+				const reply = generation ? textSse("```python\n" + source + extra + "```", 80, 75) :
+					actions[n - 2] ?? textSse("Observed tests only", 60, 4);
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(reply);
+				return;
+			}
+			if (replan || retry || independent) {
 				const send = (s: string) => response.writeHead(200, { "Content-Type": "text/event-stream" }).end(s);
 				const batch = (...calls: { name: string; args: Record<string, unknown> }[]) =>
 					toolCallsSse(calls, longReview ? 7998 + n : index + 40, 12, true);
@@ -179,6 +273,42 @@ it
 					typeof m.content === "string" ? m.content : (m.content?.map((c) => c.text).join("") ?? ""),
 				);
 				const latest = messages.at(-1) ?? "";
+				if (splitBug || independent) {
+					const work = { id: "fix", title: "Fix increment", expectedOutcome: "Return n plus one", verification: "pytest", timing: "before" };
+					const plan = (steps: object[]) => ({
+						name: "enhanced_task_plan_update", args: { change: { action: "create", goal: "Fix signed increments", steps } },
+					});
+					if (independent) {
+						if (n === 1) return void send(batch(plan([work, {
+							...work, id: "sign", title: "Repair parse", expectedOutcome: "Preserve sign", dependsOn: ["fix"],
+						}]), tests));
+						if (n === 2) return void send(batch(edit("return n", "return n + 1"), tests));
+						if (n === 3) return void send(batch(tests));
+						if (n === 4) return void send(batch(edit("return abs(n)", "return n"), tests));
+						return void send(textSse("Review results", 54, 5));
+					}
+					const read = { id: "read", title: "Read calc.py", expectedOutcome: "Locate add_one", verification: "none" };
+					if (n === 1 || mode === "cli-bug-split-budget") return void send(batch(plan([
+						...(reuse ? [] : [read]),
+						{ ...work, id: "repro", title: "Reproduce", expectedOutcome: "Failing baseline" },
+						{ ...work, timing: "after", dependsOn: reuse ? ["repro"] : ["read", "repro"] },
+					])));
+					if (n === 2 && latest.includes("TASK_V2_BUG_PHASE_SPLIT") && latest.includes("timing=before")) {
+						if (reuse) return void send(batch(plan([work]), tests));
+						return void send(batch({ name: "read", args: { path: file } }, plan([read, { ...work, dependsOn: ["read"] }])));
+					}
+					if (!reuse && n === 3 && latest.includes('"steps"')) {
+						const { task, steps } = JSON.parse(latest);
+						return void send(batch({ name: "enhanced_task_plan_update", args: { change: {
+							action: "advance", taskId: task.taskId, revision: task.revision, stepId: steps[0].stepId, status: "completed",
+						} } }, tests));
+					}
+					if (latest.includes('"status":"failed"')) {
+						if (n === (reuse ? 3 : 4)) return void send(batch(edit("return n", "return n + 2"), tests));
+						return void send(batch(edit("return n + 2", "return n + 1"), tests));
+					}
+					return void send(textSse("Review results", 54, 5));
+				}
 				if (n === 1)
 					return void send(
 						batch(
@@ -253,7 +383,7 @@ it
 			}
 			if (mode === "delivery-drift" && n === 5) writeFileSync(join(workspace, "calc.py"), original);
 			// Only the provider simulates decisions. No plan, target, solution or test is installed in the project.
-			if (cli) {
+			if (cli && !refactor) {
 				const messages = (body.messages as { role: string; content: string | { text: string }[] }[]).map((m) => ({
 					role: m.role,
 					content: typeof m.content === "string" ? m.content : (m.content ?? []).map((x) => x.text).join(""),
@@ -261,9 +391,17 @@ it
 				const request =
 					messages.find((m) => m.role === "user" && m.content.includes("Approved editable files:"))?.content ?? "";
 				const latest = messages.at(-1)!.content;
-				const send = (s: string) => response.writeHead(200, { "Content-Type": "text/event-stream" }).end(s);
+				const send = (s: string) => {
+					if (high) {
+						const tag = (generation ? "test" : "code") + "-marker-" + index;
+						s = s.replace('"delta":{"role":"assistant"', '"delta":{"role":"assistant","reasoning_content":"' + tag + '"')
+							.replace('"usage":{', '"usage":{"completion_tokens_details":{"reasoning_tokens":2},');
+					}
+					response.writeHead(200, { "Content-Type": "text/event-stream" }).end(s);
+				};
 				const target = /Approved editable files: \["(\w+\.py)"\]/.exec(request)?.[1];
 				if (generation) {
+					if (high && testing === 1) return void send(call("read", {path:"calc.py"}));
 					const module = /\b(calc|new)\.py\b/.exec(JSON.stringify(messages))?.[1];
 					return void send(textSse("```python\n" + source.replace("from calc", "from " + module) + "```", 51, 12));
 				}
@@ -278,6 +416,10 @@ it
 								action: "create",
 								goal,
 								steps: [
+									...(mode === "cli-reading" ? [{
+										id: "read", title: "Read " + target + " to understand the interface",
+										expectedOutcome: "Locate add_one", verification: "none",
+									}] : []),
 									{
 										id: "implement",
 										title: (newModule ? "Create " : "Repair ") + target,
@@ -351,12 +493,42 @@ it
 				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(textSse("```python\n" + rejected + "```", 51, 300));
 				return;
 			}
+			if (generation && (mode === "preparation-crash" || mode === "invalid-twice" || mode === "supplement-denied" || (mode === "supplement-revise" && testing === 1))) {
+				const bad = "from calc import add_one\ndef test_bad(): assert add_one(1) != 0\n";
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(textSse("```python\n" + bad + "```", 51, 25));
+				return;
+			}
+			if (dispute && !generation && n >= 3) {
+				const request = n===3 ? edit("return n","return n + 2") :
+					n===5 ? edit("return n + 2","return 2 + n") : call("run_tests",{});
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(request);
+				return;
+			}
+			if (mode === "progress-stop" && !generation && n >= 3) {
+				const reply = n === 4 ? edit("return n","return n + 1") : n === 6 ? call("run_tests",{}) : textSse("Done", 55, 5);
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(reply);
+				return;
+			}
+			if (mode === "repeat-read" && n >= 2) {
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(call("read", { path: file, limit: 100 + n }));
+				return;
+			}
+			if (mode === "early-stop" && n === 3) {
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(textSse("All done", 66, 5));
+				return;
+			}
+			if (mode === "no-progress" && n >= 2) {
+				const reply = n % 2 === 0 ? call("enhanced_task_get", {}) :
+					call("enhanced_task_plan_update", {change: {action:"create", goal:"Again", steps:[{id:"fix", title:"Fix calc", expectedOutcome:"Add one", verification:"pytest"}]}});
+				response.writeHead(200, { "Content-Type": "text/event-stream" }).end(reply);
+				return;
+			}
 			const answer = generation
 				? textSse(
 						"```python\n" +
 							(mode === "revision" && testing === 1
 								? "def test_invalid(: pass\n"
-								: testing === 1 || mode === "revision" || mode === "source-policy" || mode === "truncated-test"
+								: testing === 1 || mode === "revision" || mode === "source-policy" || mode === "truncated-test" || mode === "truncated-high"
 									? code
 									: "from calc import add_one\ndef test_other(): assert add_one(2)==3\n") +
 							"```",
@@ -367,14 +539,14 @@ it
 					? call("enhanced_task_plan_update", {
 							change: {
 								action: "create",
-								goal: "Add one",
+								goal: refactor ? "Keep add_one behavior and extract operations" : "Add one",
 								steps: [
 									{
 										id: "fix",
 										title: "Fix calc",
-										expectedOutcome: "Increment by one",
+										expectedOutcome: mode === "revision" ? "Invented constraint: reject zero" : "Increment by one",
 										verification: "pytest",
-										...(feature || mode === "custom-policy" ? { timing: "after" } : {}),
+										...(feature || split || mode === "custom-policy" ? { timing: "after" } : {}),
 									},
 									...(twoSteps
 										? [
@@ -413,9 +585,9 @@ it
 									? call("run_tests", {})
 									: (mode === "resume" || mode === "tamper") && (n === 3 || n === 4)
 										? textSse("Pause", 50 + n, 4)
-										: n === (mode === "resume" ? 5 : 3)
+										: n === (mode === "resume" ? 5 : mode === "early-stop" ? 4 : 3)
 											? edit("return n", "return n + 1")
-											: n === (mode === "resume" ? 6 : 4)
+											: n === (mode === "resume" ? 6 : mode === "early-stop" ? 5 : 4)
 												? call("run_tests", {})
 												: textSse("Verified increment", 64, 8);
 			response.writeHead(200, { "Content-Type": "text/event-stream" }).end(answer);
@@ -444,21 +616,23 @@ it
 				},
 				cwd: root,
 				agentDir,
-				goal: replan
+				goal: semantic ? "Calculate the next interval endpoint with add_one(n), exactly n plus one." : refactor
+					? "Keep add_one behavior. " + (split ? "Delegate to ops.increment and signed.normalize, a sign-preserving identity." : "Extract an internal helper.")
+					: replan || independent
 					? "Fix add_one for positive and negative integers. parse must preserve the input sign."
 					: "Make add_one add one for positive and negative integers.",
-				editFiles: [file],
+				editFiles: split ? ["calc.py", "ops.py", "signed.py"] : [file],
 				files:
 					mode === "custom-policy"
 						? ["calc.py", "pytest.ini"]
 						: feature
 							? []
-							: reuse || mode === "supplement" || mode === "partial"
+							: reuse || supplement || mode === "partial"
 								? ["calc.py", "test_calc.py"]
 								: ["calc.py"],
-				newFiles: feature ? [file] : [],
+				newFiles: split ? ["ops.py", "signed.py"] : feature ? [file] : [],
 				targets: mode === "reuse" ? ["test_calc.py"] : [],
-				intent: feature || mode === "custom-policy" || twoSteps ? ("feature" as const) : ("bug" as const),
+				intent: feature || refactor || mode === "custom-policy" || twoSteps ? ("feature" as const) : ("bug" as const),
 				image: mode === "no-image" ? "sha256:" + "0".repeat(64) : image!,
 				provider: { baseUrl: stub.url, apiKey: "mock-upstream-key" },
 				trusted: true,
@@ -478,6 +652,10 @@ it
 							notices.push(m);
 						},
 						confirm: async (_title, message) => {
+							if (high) {
+								expect(message).toContain("flash-high");
+								expect(message).toContain("240000");
+							}
 							if (shared) expect(message).toMatch(/"maxTotalTokens":\s*100000/);
 							return approved;
 						},
@@ -506,7 +684,27 @@ it
 					expect(notices.at(-1), JSON.stringify(notices)).toContain('"workspace"');
 					const summary = JSON.parse(notices.at(-1)!);
 					workspaces.add(summary.workspace);
-					if (replan || retry) {
+					if (refactor) {
+						if (mode === "cli-refactor-missing" || mode === "cli-refactor-regression") {
+							expect(summary.status).not.toBe("completed");
+							if (mode === "cli-refactor-regression") expect(summary.tests[0].failed).toBe(2);
+							else {
+								expect(summary.tests).toHaveLength(0);
+								expect(summary.blocked).toBe("MA4_BASELINE_INCOMPLETE");
+							}
+						} else {
+							expect(summary.status, JSON.stringify(summary)).toBe("completed");
+							expect(summary.changes).toEqual(split ? ["calc.py", "ops.py", "signed.py"] : ["calc.py"]);
+							expect(summary.tests[0].baseline).toBe("passed");
+							expect(summary.checks[0]).toMatchObject({status:"passed",passed:split ? 3 : 2});
+							expect(wire.at(-1)).toContain("structural delegation");
+						}
+						expect(wire[0]).toContain("new public APIs");
+						expect(summary.structureVerification).toBe("not_run");
+						expect(readFileSync(join(root, file), "utf8")).toBe(initial);
+						return;
+					}
+					if (replan || retry || independent) {
 						const scope = createTaskStorageScope(
 							createProjectScope({ cwd: summary.workspace, agentDir }),
 							agentDir,
@@ -517,6 +715,15 @@ it
 							const events = db.modelPlanEvents(summary.taskId);
 							const receipts = task.evidence.filter((e) => e.pytest);
 							const ledger = storedBudgetSnapshot({ databasePath: scope.databasePath, id: summary.taskId })!;
+							if (mode === "cli-bug-split-budget") {
+								expect(wire[1]).toContain("TASK_V2_BUG_PHASE_SPLIT");
+								expect(summary).toMatchObject({ status: "budget_exhausted", tests: [], changes: [] });
+								expect(sequence).toBe(2);
+								expect(ledger.status.requestsStarted).toBe(2);
+								expect(events.some((e) => e.type === "v2_create" || e.type === "v2_preparation")).toBe(false);
+								expect(receipts).toHaveLength(0);
+								return;
+							}
 							if (mode === "cli-review-overflow") {
 								expect(summary).toMatchObject({ status: "budget_exhausted", blocked: "GATEWAY_TOKEN_BUDGET" });
 								expect(task.steps[0]).toMatchObject({ status: "completed", verificationStatus: "passed" });
@@ -557,12 +764,30 @@ it
 								expect(review.candidateReservedTokens + toolBytes[0]!).toBeGreaterThan(22_628);
 							}
 							expect(task.task.status).toBe("completed");
-							expect(
-								task.steps.every((s) => s.status === "completed" && s.verificationStatus === "passed"),
-							).toBe(true);
+							if (mode === "cli-bug-split-generated") {
+								expect(task.steps[0]).toMatchObject({ status: "completed", verificationStatus: "not_required" });
+								expect(task.steps[1]?.dependsOn).toEqual([task.steps[0]!.stepId]);
+							}
+							const checks = mode === "cli-bug-split-generated" ? task.steps.slice(1) : task.steps;
+							expect(checks.every((s) => s.status === "completed" && s.verificationStatus === "passed")).toBe(true);
 							expect(summary.tests[0].baseline).toBe("failed");
 							expect(db.verifyConsistency(summary.taskId)).toBe(true);
-							if (replan) {
+							if (splitBug) {
+								expect(wire[1]).toContain("TASK_V2_BUG_PHASE_SPLIT");
+								expect(testing).toBe(reuse ? 0 : 1);
+								expect(events.filter((e) => e.type === "v2_create")).toHaveLength(1);
+								expect(events.filter((e) => e.data.event === "baseline_started")).toHaveLength(1);
+								expect(checks).toHaveLength(1);
+								expect(summary.tests).toHaveLength(1);
+							}
+							if (independent) {
+								expect(task.steps[1]?.dependsOn).toEqual([task.steps[0]!.stepId]);
+								expect(summary.tests).toMatchObject([{baseline: "failed"}, {baseline: "failed"}]);
+								expect(receipts.map((e) => [e.stepId, e.pytest!.passed])).toEqual([
+									[task.steps[0]!.stepId, 2], [task.steps[0]!.stepId, 2], [task.steps[1]!.stepId, 1],
+								]);
+								expect(receipts[1]!.sourceRef).toBe("host:regression");
+							} else if (replan) {
 								expect(testing).toBe(2);
 								expect(task.task.planRevision).toBe(3);
 								expect(events.filter((e) => e.type === "v2_replan")).toHaveLength(1);
@@ -654,12 +879,33 @@ it
 					expect(summary.status, JSON.stringify([notices, wire.map((w) => w.slice(-175))])).toBe("completed");
 					expect(summary.tests[0].failed).toBe(feature ? 0 : 2);
 					expect(summary.tests[0].passed).toBe(feature ? 2 : 0);
-					expect(testing).toBe(1);
+					expect(testing).toBe(high || semantic ? 2 : 1);
+					if (high) {
+						const history: Record<string,string[]> = { test:[], code:[] };
+						for (const [i,body] of highRequests.entries()) {
+							const role = wire[i]!.includes("preparing a pytest suite") ? "test" : "code";
+							expect(body).toMatchObject({model:"deepseek-flash", thinking:{type:"enabled"}, reasoning_effort:"high"});
+							expect(body.temperature).toBeUndefined();
+							expect(body.max_tokens).toBe(i === sequence - 1 ? 4096 : 8192);
+							const replies = (body.messages as Record<string,unknown>[]).filter(m => m.role === "assistant");
+							expect(replies.map(m => m.reasoning_content)).toEqual(history[role]);
+							expect(JSON.stringify(replies.map(m => m.content))).not.toContain("-marker-");
+							history[role]!.push(role+"-marker-"+(i+1));
+						}
+						expect(notices.join(" ")).not.toContain("-marker-");
+					}
 					const storage = new TaskProvider(
 						createTaskStorageScope(createProjectScope({ cwd: summary.workspace, agentDir }), agentDir),
 					);
 					try {
 						const state = storage.get(summary.taskId)!;
+						if (high) {
+							const ledger = storedBudgetSnapshot({databasePath:storage.scope.databasePath,id:summary.taskId})!.status;
+							expect(ledger.limits).toMatchObject({maxTotalTokens:240000,maxRequests:18,maxTotalCostUsd:0.11,requestTimeoutMs:120000});
+							expect(ledger.requestOutcomes.every(o=>o.reasoningTokens===2)).toBe(true);
+							expect(ledger.actualTotalTokens).toBe(ledger.actualInputTokens + ledger.actualOutputTokens);
+							expect(ledger.requestsStarted).toBe(sequence);
+						}
 						expect(state.task.status).toBe("completed");
 						expect(state.steps[0]).toMatchObject({
 							status: "completed",
@@ -672,8 +918,21 @@ it
 							runId: summary.taskId,
 						});
 						expect(storage.modelPlanEvents(summary.taskId).filter((e) => e.type === "v2_create")).toHaveLength(1);
+						if (mode === "cli-reading") {
+							expect(state.steps).toHaveLength(1);
+							expect(state.steps[0]!.expectedOutcome).toContain("Locate add_one");
+							expect(state.evidence.some(e => e.confidenceClass === "model_claim")).toBe(false);
+						}
 					} finally {
 						storage.close();
+					}
+					if (semantic) {
+						const afterRead = wire.filter((w) => w.includes("preparing a pytest suite"))[1]!;
+						expect(afterRead).toContain("def add_one(n)");
+						expect(afterRead).not.toContain("return n");
+						expect(reviews).toHaveLength(0);
+						expect(notices.join(" ")).not.toContain("独立复核");
+						expect(wire[0]).toContain("Default to one pytest step");
 					}
 					expect(summary.checks[0].passed).toBe(2);
 					const path = join(summary.workspace, summary.tests[0].targets[0]);
@@ -707,12 +966,12 @@ it
 				}
 				return;
 			}
-			if (mode === "crash" || mode === "replan-crash" || mode === "replan-switch") {
+			if (mode === "preparation-crash" || mode === "crash" || mode === "replan-crash" || mode === "replan-switch") {
 				const child = fork(
 					new URL("../fixtures/task-product-child.ts", import.meta.url),
 					[
 						JSON.stringify({ ...options, signal: undefined }),
-						mode === "replan-switch" ? "switch" : replan ? "2" : "1",
+						mode === "preparation-crash" ? "preparation" : mode === "replan-switch" ? "switch" : replan ? "2" : "1",
 					],
 					{ execArgv: ["--experimental-strip-types"], stdio: ["ignore", "ignore", "inherit", "ipc"] },
 				);
@@ -727,7 +986,16 @@ it
 					createTaskStorageScope(createProjectScope({ cwd: manifest.workspace, agentDir }), agentDir),
 				);
 				const step = before.get(taskId!)!.steps[0]!;
+				const events = before.modelPlanEvents(taskId!);
 				before.close();
+				if (mode === "preparation-crash") {
+					expect(step.validation?.kind).toBe("prepare_pytest");
+					expect(events.findLast(e => e.type === "v2_preparation")?.data.event).toBe("baseline_observed");
+					expect(sequence).toBe(3);
+					await expect(runProductTask({ ...options, resume: taskId })).rejects.toThrow();
+					expect(sequence).toBe(3);
+					return;
+				}
 				expect(step.validation?.kind).toBe("pytest");
 				expect(sequence).toBe(mode === "replan-switch" ? 4 : replan ? 5 : 3);
 				const previous = storedBudgetSnapshot({ databasePath: before.scope.databasePath, id: taskId! })!;
@@ -791,6 +1059,52 @@ it
 			}
 			let result = await runProductTask(options);
 			workspaces.add(result.workspace);
+			if (mode === "invalid-twice" || mode === "supplement-denied" || mode === "supplement-revise") {
+				expect(testing, JSON.stringify(progress)).toBe(2);
+				const storage = new TaskProvider(createTaskStorageScope(createProjectScope({ cwd: result.workspace, agentDir }), agentDir));
+				try {
+					const events = storage.modelPlanEvents(result.taskId).filter(e => e.type === "v2_preparation");
+					expect(events.filter(e => e.data.event === "baseline_started")).toHaveLength(2);
+					expect(events.filter(e => e.data.event === "source_check_started")).toHaveLength(supplement ? 1 : 0);
+					if (mode !== "supplement-revise") {
+						const view = taskView(new TaskService(storage, 12), result.taskId);
+						expect(view?.progress.blockedReason).toBe("MA4_GENERATED_SOURCE_REJECTED");
+						expect(view?.recovery.candidate).toBe(false);
+					}
+				} finally {
+					storage.close();
+				}
+				expect(wire[3]).toContain("MA4_GENERATED_SOURCE_REJECTED");
+				expect(wire[3]).toContain("COMPARISON");
+				if (mode === "supplement-revise") {
+					expect(result.task?.task.status, JSON.stringify(progress)).toBe("completed");
+					expect(result.suites[0]?.version).toBe(2);
+					expect(result.suites[0]?.passToPass).toContain("test_calc.py::test_existing");
+					expect(result.task?.evidence.find((e) => e.pytest)?.pytest).toMatchObject({ passed: 2, failed: 0 });
+				} else {
+					expect(result.blocked).toBe("MA4_GENERATED_SOURCE_REJECTED");
+					expect(result.task?.task.status).toBe("paused");
+					expect(result.task?.lastCheckpoint?.taskRevision).toBe(result.task?.task.revision);
+					expect(sequence).toBe(4);
+					expect(result.suites).toHaveLength(0);
+					expect(result.changes).toHaveLength(0);
+					expect(progress.join(" ")).toMatch(/COMPARISON.*剩余修订 0/);
+					await expect(runProductTask({ ...options, resume: result.taskId })).rejects.toThrow();
+					expect(sequence).toBe(4);
+				}
+				return;
+			}
+			if (mode === "read-repeat" || mode === "read-pages") {
+				expect(testing).toBe(mode === "read-repeat" ? 4 : 5);
+				expect(sequence).toBe(5 + testing);
+				expect(result.budget.requestsStarted).toBe(sequence);
+				expect(result.budget.limits.maxRequests).toBe(14);
+				expect(result.task?.task.status, JSON.stringify(progress)).toBe("completed");
+				expect(wire[4]).not.toContain("Repeated complete reads");
+				expect(wire[5].includes("Repeated complete reads")).toBe(mode === "read-repeat");
+				expect(wire.at(-1)).not.toContain("Repeated complete reads");
+				return;
+			}
 			if (mode === "source-overflow") {
 				expect(result.blocked).toBe("MA4_GENERATED_CASE_LIMIT");
 				expect(sequence).toBe(4);
@@ -806,15 +1120,22 @@ it
 				expect(result.blocked).toBe(code);
 				expect(result.task?.task.status).toBe(mode === "preparation-budget" ? "budget_exhausted" : "paused");
 				expect(progress.join(" ")).toContain("测试准备中断 " + code);
+				if (mode === "preparation-budget") expect(progress.join(" ")).toMatch(/generation.*需要 3 次.*剩余 2 次/);
 				expect(progress.join(" ")).toContain("审查");
 				expect(result.suites).toHaveLength(0);
 				expect(result.changes).toHaveLength(0);
 				return;
 			}
 			if (mode.startsWith("truncated-")) {
-				expect(result.budget.requestOutcomes.find((o) => o.modelStopReason === "length")?.actualMaxTokens).toBe(2048);
+				const cut = result.budget.requestOutcomes.find((o) => o.modelStopReason === "length");
+				expect(cut?.actualMaxTokens).toBe(high ? 8192 : 2048);
+				if (high) {
+					expect(cut).toMatchObject({ sawReasoning: true, sawVisibleText: false, visibleTextTokens: 0 });
+					expect(testing).toBe(2);
+					expect(JSON.stringify([wire, progress, result.budget])).not.toContain("private-cut");
+				}
 				expect(result.budget.requestsStarted).toBe(sequence);
-				expect(result.budget.limits.maxTotalTokens).toBe(50_000);
+				expect(result.budget.limits.maxTotalTokens).toBe(high ? 240_000 : 50_000);
 				expect(progress.join(" ")).toContain("截断");
 				if (mode === "truncated-twice" || mode === "truncated-cancel") {
 					expect(testing).toBe(mode === "truncated-twice" ? 2 : 1);
@@ -918,9 +1239,72 @@ it
 				expect(sequence).toBe(calls);
 				return;
 			}
+			if (dispute) {
+				expect(result.blocked, JSON.stringify(progress)).toBe("TASK_TEST_DISPUTE");
+				expect(result.task?.task.status).toBe("paused");
+				expect(result.suites[0]?.version).toBe(1);
+				expect(readFileSync(join(result.workspace, result.suites[0]!.files[0]!.path), "utf8")).toBe(source);
+				expect(progress.join(" ")).toContain("test_increment");
+				expect(result.dispute).toMatchObject({ suiteHash: result.suites[0]!.suiteId, failedAttempts: 2, actual: "3", expected: "2" });
+				const denied = mode === "dispute-denied";
+				expect(reviews).toHaveLength(denied ? 0 : 1);
+				expect(sequence).toBe(denied ? 7 : 8);
+				expect(result.budget.requestOutcomes.filter(o => o.reservationDiagnostics.stage === "diagnosis")).toHaveLength(denied ? 0 : 1);
+				if (denied || mode === "dispute-invalid") {
+					expect(result.dispute?.review).toBeUndefined();
+					expect(progress.join(" ")).toContain(denied ? "复核未完成 GATEWAY_FUTURE_REQUEST_BUDGET" : "复核未完成 MA4_REVIEW_INVALID");
+					return;
+				}
+				const review = reviews[0]!;
+				expect(review.tools ?? []).toHaveLength(0);
+				expect(JSON.stringify(review.messages)).not.toContain("return n");
+				expect(JSON.stringify(review.messages)).not.toContain("preparing a pytest suite");
+				expect(JSON.stringify(review.messages)).toContain("test_increment");
+				expect(result.dispute?.review?.decision).toBe(mode === "dispute" ? "accept" : mode.slice(8));
+				return;
+			}
+			if (mode === "progress-stop") {
+				expect(result.task?.task.status, JSON.stringify(progress)).toBe("completed");
+				expect(result.task?.steps[0]?.verificationStatus).toBe("passed");
+				expect(sequence).toBe(8);
+				return;
+			}
+			if (mode === "repeat-read") {
+				expect(result.blocked).toBe("TASK_NO_PROGRESS");
+				expect(sequence).toBe(7);
+				return;
+			}
+			if (mode === "early-stop") {
+				expect(wire[4]).toContain("TASK_CONTINUE_STEP");
+				expect(wire[4]).not.toContain("Final review.");
+				expect(wire[4]).toContain("Remaining requests: 4");
+				expect(result.task?.task.status).toBe("completed");
+				expect(result.task?.steps[0]?.verificationStatus).toBe("passed");
+				expect(sequence).toBe(7);
+				return;
+			}
+			if (mode === "no-progress") {
+				expect(result.task?.task.status, JSON.stringify(progress)).toBe("paused");
+				expect(result.blocked).toBe("TASK_NO_PROGRESS");
+				expect(wire.join(" ")).toContain("TASK_NO_PROGRESS");
+				expect(sequence).toBe(6);
+				expect(result.changes).toHaveLength(0);
+				return;
+			}
 			if (mode === "resume") {
-				expect(result.task?.task.status).toBe("running");
+				expect(result.task?.task.status).toBe("paused");
+				expect(result.blocked).toBe("TASK_INCOMPLETE_STEP");
 				const suiteId = result.suites[0]?.suiteId;
+				const configPath = join(agentDir, "pi-enhanced.json");
+				const saved = readFileSync(configPath, "utf8");
+				const calls = sequence;
+				writeFileSync(configPath, JSON.stringify({
+					modules: { "task-manager": { mode: "v2", modelPlanTool: true, multiAgentTokenBudget: true, modelProfile: "flash-high" } },
+					budget: {tier:"premium"},
+				}));
+				await expect(runProductTask({ ...options, resume: result.taskId })).rejects.toThrow("TASK_WORKSPACE_CHANGED");
+				expect(sequence).toBe(calls);
+				writeFileSync(configPath, saved);
 				result = await runProductTask({ ...options, resume: result.taskId });
 				expect(result.suites[0]?.suiteId).toBe(suiteId);
 				expect(testing).toBe(1);
@@ -943,6 +1327,13 @@ it
 			}
 			if (mode === "regression") {
 				expect(result.suites).toHaveLength(2);
+				const requests = wire.filter(w => w.includes("preparing a pytest suite"));
+				expect(requests).toHaveLength(2);
+				for (const [i, scope] of ["Fix calc", "Check another value"].entries()) {
+					expect(requests[i]).toContain(options.goal);
+					expect(requests[i]).toContain(scope);
+					expect(requests[i]).not.toContain("Increment two");
+				}
 				expect(result.budget.requestsStarted).toBe(8);
 				expect(result.task?.task.status).toBe("budget_exhausted");
 				expect(result.blocked).toBe("GATEWAY_REQUEST_LIMIT");
@@ -983,6 +1374,11 @@ it
 			if (mode === "revision") {
 				expect(testing).toBe(2);
 				expect(result.suites[0]?.version).toBe(2);
+				for (const request of [wire[2]!, wire[3]!]) {
+					expect(request).toContain(options.goal);
+					expect(request).not.toContain("Invented constraint: reject zero");
+				}
+				expect(result.suites[0]!.criteria[0]!.text).toBe(options.goal);
 			}
 			if (mode === "supplement") {
 				expect(result.suites[0]?.files).toHaveLength(2);

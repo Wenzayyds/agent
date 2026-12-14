@@ -47,3 +47,43 @@ it.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))("resumes exac
   expect(resumed.state.preparation?.suite?.frozen).toBe(true);
  } finally {await close(stub.server);rmSync(root,{recursive:true,force:true});}
 },90000);
+
+it.skipIf(!dockerImageAvailable() || !dockerImageAvailable(image))(
+	"Coordinator revises a supplement without spending a third baseline",
+	async () => {
+		const root = mkdtempSync(join(realpathSync.native(tmpdir()), "ma-supplement-"));
+		const workspace = join(root, "work"), agentDir = join(root, "agent");
+		mkdirSync(workspace);
+		mkdirSync(agentDir);
+		writeFileSync(join(workspace, "calc.py"), "def advance(n): return n\n");
+		writeFileSync(join(workspace, "test_calc.py"), "from calc import advance\ndef test_positive(): assert advance(1)>0\n");
+		const messages: string[] = [];
+		const replies = [
+			textSse("```python\nfrom calc import advance\ndef test_value(): assert advance(0) != 0\n```", 70, 25),
+			textSse("```python\nfrom calc import advance\ndef test_value(): assert advance(0) == 1\n```", 72, 25),
+			toolCallSse("edit", {path:"calc.py", edits:[{oldText:"return n", newText:"return n + 1"}]}, 80, 25),
+			textSse("Fixed", 75, 5),
+		];
+		const stub = await startStubProvider((body, response) => {
+			messages.push(JSON.stringify(body.messages));
+			response.writeHead(200, {"Content-Type":"text/event-stream"}).end(replies[messages.length-1] ?? textSse("Stop", 50, 5));
+		});
+		try {
+			const result = await runMultiLocal({
+				candidateStandard90k: true, testContext: true, agentDir,
+				sandbox: sandboxConfigForTesting({workspace, runId: randomUUID(), containerOwner: randomUUID()}),
+				pytest: {image, files:["calc.py", "test_calc.py"], tests:[]},
+				provider: {baseUrl:stub.url,apiKey:"mock-upstream-key",modelId:"deepseek-flash",pricing:{inputUsdPerMillion:0.3,outputUsdPerMillion:1.2}},
+			}, {goal:"Advance each value by one",testSource:"auto",intent:"bug",editFiles:["calc.py"],diagnose:true});
+			expect(result.state.phase, result.state.reason).toBe("completed");
+			expect(result.state.preparation).toMatchObject({attempt:2, runs:2, suite:{version:2, frozen:true}});
+			expect(result.state.preparation?.suite?.passToPass).toContain("test_calc.py::test_positive");
+			expect(result.state.report?.receipt).toMatchObject({status:"passed", passed:2});
+			expect(messages[1]).toContain("MA4_GENERATED_SOURCE_REJECTED");
+			expect(result.budget?.requestsCompleted).toBe(4);
+		} finally {
+			await close(stub.server);
+			rmSync(root, {recursive:true, force:true});
+		}
+	}, 90000,
+);

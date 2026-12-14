@@ -75,16 +75,10 @@ function observedProgram(
 	checkAssertions: boolean,
 	generated: readonly string[],
 	modules: readonly string[],
+	sourceOnly: boolean,
 ): string {
-	const prelude =
-		candidateImport === "pytest" ? pytestSourceProgram : candidateImport === "requests" ? requestsSourceProgram : "";
-	return (
-		// Test exit hooks run before this hook. Only a complete report at the end of stdout can certify a run.
-		"import atexit\nfinal_report = None\natexit.register(lambda: print(final_report, flush=True) if final_report is not None else None)\n" +
-		prelude +
-		setup +
-		`
-targets = sys.argv[-${targetCount}:]
+	// Static preflight has no workspace on sys.path, no project imports and no pytest report.
+	const sourceCheck = `
 import base64, hashlib, json
 ${checkAssertions ? pytestAssertionCheck : ""}
 ${generated.length ? generatedSourceCheck : ""}
@@ -95,6 +89,18 @@ for path in generated:
     except (ValueError, SyntaxError, UnicodeError) as exc:
         print("SOURCE_REJECTED", type(exc).__name__, getattr(exc, "lineno", 0), str(exc)[:100])
         raise SystemExit(2)
+`;
+	if (sourceOnly) return "import sys, pytest, copy\n" + sourceCheck;
+	const prelude =
+		candidateImport === "pytest" ? pytestSourceProgram : candidateImport === "requests" ? requestsSourceProgram : "";
+	return (
+		// Test exit hooks run before this hook. Only a complete report at the end of stdout can certify a run.
+		"import atexit\nfinal_report = None\natexit.register(lambda: print(final_report, flush=True) if final_report is not None else None)\n" +
+		prelude +
+		setup +
+		`
+targets = sys.argv[-${targetCount}:]
+${sourceCheck}
 
 class Calls:
     complete = ${detailedComparison ? "True" : "False"}
@@ -305,7 +311,9 @@ export function createPytestExecutor(
 	detailedComparison = false,
 	checkAssertions = false,
 	generatedPaths: readonly string[] = [],
+	sourceOnly = false,
 ) {
+	if (sourceOnly && (generatedPaths.length !== 1 || input.candidateImport)) throw Error("PYTEST_SOURCE_POLICY_DENIED");
 	const generated = [...generatedPaths];
 	if (
 		generated.length &&
@@ -443,6 +451,7 @@ export function createPytestExecutor(
 								.filter((p) => p.endsWith(".py") && !isPytestSupportFile(p, policy.tests))
 								.map((p) => p.slice(0, -3).replaceAll("/", "."))
 						: [],
+					sourceOnly,
 				),
 				"--rootdir=/workspace",
 				...(policy.candidateImport === "pytest"
@@ -582,7 +591,9 @@ export function createPytestExecutor(
 				const state = JSON.parse(docker(["inspect", id!, "--format", "{{json .State}}"]));
 				if (state.Status !== "exited" || state.OOMKilled || state.Error || state.ExitCode !== result.exitCode)
 					throw new Error("PYTEST_EXECUTION_FAILED");
-				if (result.exitCode === 0 && completedPasses !== undefined) {
+				if (sourceOnly && result.exitCode === 0) {
+					result.status = "skipped"; // No collection, no execution and never a verification receipt.
+				} else if (result.exitCode === 0 && completedPasses !== undefined) {
 					result.status = completedPasses > 0 ? "passed" : "skipped";
 				} else if (result.exitCode === 1) {
 					result.status = "failed";
@@ -613,7 +624,7 @@ export function createPytestExecutor(
 			elapsed += performance.now() - started;
 			busy = false;
 		}
-		if (files)
+		if (files && !sourceOnly)
 			observe?.(
 				{
 					comparison: result.status === "failed" || result.status === "passed" ? comparison : undefined,

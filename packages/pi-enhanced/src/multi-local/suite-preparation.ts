@@ -7,6 +7,7 @@ import {
 	isPytestConfig,
 	type PytestConfig,
 	type PytestEvidence,
+	type PytestResult,
 	pytestFileVersions,
 } from "../sandbox/pytest.ts";
 import { MAX_GENERATED_CASES } from "../sandbox/pytest-quality.ts";
@@ -20,7 +21,11 @@ import {
 } from "./frozen-suite.ts";
 import { digest, type MultiLocalRequest, publicPytestDiagnostic } from "./protocol.ts";
 
-import { type GenerationFeedback, makeTestGenerationPrompt, parseTestGenerationReply } from "./test-generation.ts";
+import {
+	type GenerationFeedback,
+	makeTestGenerationPrompt,
+	parseTestGenerationReply,
+} from "./test-generation.ts";
 import { discoverTestSource } from "./test-source.ts";
 
 export interface SuitePreparation {
@@ -74,13 +79,60 @@ export function planSuite(
 		baselineLimit,
 	};
 }
+// Never forward arbitrary container output. Only copy bounded numbers and known rule names.
+function draftIssue(result: PytestResult, remainingRevisions: 0 | 1): Exclude<GenerationFeedback, string> | undefined {
+	if (result.status !== "unsupported" || result.truncated) return;
+	const overflow = /(STATIC_MIN|STATIC|COLLECTION) GENERATED_CASE_LIMIT (\d{1,12})\s*$/.exec(result.output);
+	const rejection =
+		/^SOURCE_REJECTED (SyntaxError|ValueError|UnicodeError) (\d{1,6})(?: unsupported test at line (\d{1,6})(?: ([A-Z_]+))?)?/.exec(
+			result.output,
+		);
+	const line = Number(rejection?.[3] ?? rejection?.[2] ?? 0);
+	const hints = {
+		COMPARISON: "Compare an actual result with an expected literal using ==. No ordering, != or chained comparisons.",
+		DYNAMIC_PARAMETERS: "Use literal argument names and explicit literal rows. Match every row to the argument count.",
+		INDEPENDENCE:
+			"Compare matching paths on the result and its direct input with is not. Also assert the full result against independent expected content.",
+		SINGLETON: "Use is only for a function result compared to None, True or False.",
+		RESERVED_PARAMETER: "Rename pytest's reserved argument request in both parameter labels and the test signature.",
+		CONTAINER:
+			"Use a fresh local for the indexed output. Before append, assert type(local) is list. Never mutate inputs.",
+		SOURCE_POLICY: "Remove unsupported imports, calls or assignments. Check the entire file.",
+		SYNTAX: "Return syntactically complete Python.",
+	};
+	const rule =
+		(Object.keys(hints) as (keyof typeof hints)[]).find((k) => k === rejection?.[4]) ??
+		(rejection?.[1] === "SyntaxError" ? "SYNTAX" : "SOURCE_POLICY");
+	const message =
+		rejection && (!overflow || rejection[3])
+			? `Unsupported Python: ${rejection[1]} at line ${line}. ${hints[rule]}`
+			: "";
+	const count = Number(overflow?.[2]);
+	if (overflow && count > MAX_GENERATED_CASES) {
+		const lowerBound = overflow[1] === "STATIC_MIN";
+		return {
+			code: "MA4_GENERATED_CASE_LIMIT",
+			stage: overflow[1] === "COLLECTION" ? "collection" : "static",
+			expandedCases: count,
+			lowerBound,
+			limit: MAX_GENERATED_CASES,
+			remainingRevisions,
+			message: `Generated tests have ${lowerBound ? "at least " : ""}${count} expanded cases. The file limit is ${MAX_GENERATED_CASES}. Regenerate the full suite, combining redundant rows while retaining distinct requirements and boundaries. ${message}`,
+		};
+	}
+	if (rejection)
+		return { code: "MA4_GENERATED_SOURCE_REJECTED", stage: "static", line, rule, message, remainingRevisions };
+}
+
 export async function prepareSuite(input: {
+	onDraftIssue?: (issue: Exclude<GenerationFeedback, string>) => void;
 	onCaseLimit?: (count: number, limit: number) => void;
 	testContext?: boolean;
 	artifactId?: string;
 	remainingMs?: () => number;
 	taskId: string;
 	goal: string;
+	stepScope?: string;
 	policy: PytestConfig;
 	sandbox: SandboxConfig;
 	sourceFiles: string[];
@@ -146,8 +198,7 @@ export async function prepareSuite(input: {
 	const reproduced = s.mode === "auto" && s.intent === "bug" && observed?.evidence.comparison?.assertionNodes?.length;
 	// A single failing node establishes reproduction, but cannot by itself establish
 	// that several requested behaviors are covered. Use the existing coverage review.
-	const request = goal.split("\nStep:")[0]!;
-	const needsReview = collected.length === 1 && /\b(?:and|also|or)\b|以及|同时|并且|并支持|[、；;]/iu.test(request);
+	const needsReview = collected.length === 1 && /\b(?:and|also|or)\b|以及|同时|并且|并支持|[、；;]/iu.test(goal);
 	if (reproduced) {
 		// Auto-discovery without explicit targets is deliberately narrow: a matching module,
 		// a public symbol in the request and a real failing assertion that calls that symbol.
@@ -202,6 +253,35 @@ export async function prepareSuite(input: {
 			throw Error("MA4_CONTEXT_DRAFT_CHANGED");
 		return { path, attempt: s.attempt, replyHash, reason };
 	};
+	function rejectDraft(result: PytestResult, error: unknown) {
+		const issue = draftIssue(result, s.attempt < 2 && s.runs < s.baselineLimit ? 1 : 0);
+		if (issue) {
+			input.onDraftIssue?.(issue);
+			if (issue.code === "MA4_GENERATED_CASE_LIMIT") input.onCaseLimit?.(issue.expandedCases, issue.limit);
+			if (!issue.remainingRevisions) throw Error(issue.code);
+			feedback = issue;
+		} else {
+			if (
+				!(error instanceof Error) ||
+				!["MA4_BUG_NOT_REPRODUCED", "MA4_GENERATED_EXECUTION_ERROR"].includes(error.message) ||
+				s.attempt >= 2 ||
+				s.runs >= s.baselineLimit
+			)
+				throw error;
+			feedback =
+				error.message + ". Review the contract and imports. Do not copy the current implementation's output.";
+		}
+		save(
+			{
+				generated: undefined,
+				...(input.testContext && {
+					acceptedReply: undefined,
+					revisionDraft: rememberRejected(s.acceptedReply!, feedback),
+				}),
+			},
+			"draft_rejected",
+		);
+	}
 	while (true) {
 		if (generate && !s.generated) {
 			if (s.attempt >= 2) throw Error("MA4_REVISION_LIMIT");
@@ -212,11 +292,13 @@ export async function prepareSuite(input: {
 				makeTestGenerationPrompt({
 					mode: s.mode === "generated" ? "generated" : "auto",
 					goal,
+					stepScope: input.stepScope,
 					sourceFiles,
 					existingTests: s.targets,
 					documents: s.documents,
 					collectedTests: collected,
 					revisionReason: feedback,
+					remainingBaselines: s.baselineLimit - s.runs,
 				}) +
 					(previous
 						? "\nCurrent revision input: " +
@@ -287,6 +369,31 @@ export async function prepareSuite(input: {
 			criteria = s.generated.criteria;
 			current = { ...current, files: [...current.files, file], tests: [file, ...s.targets] };
 		}
+		// Keep the last baseline for execution. At most one isolated AST-only check
+		// on the first supplement, charged to the same time ledger. No test receipt.
+		if (observed && s.generated && s.attempt === 1 && s.runs + 1 === s.baselineLimit && !current.candidateImport) {
+			input.assertOriginal();
+			const spent = s.spentMs ?? 0;
+			const ms = Math.min(5000, current.timeoutMs ?? 30000, 90000 - spent, input.remainingMs?.() ?? 90000);
+			if (ms < 100) throw Error("MA4_PYTEST_TIME_LIMIT");
+			save({ spentMs: spent + ms }, "source_check_started");
+			const started = performance.now();
+			const check = await createPytestExecutor(
+				sandbox,
+				current,
+				false,
+				true,
+				true,
+				[pathFor()],
+				true,
+			)(current.tests, AbortSignal.any([AbortSignal.timeout(ms), ...(input.signal ? [input.signal] : [])]));
+			input.assertOriginal();
+			save({ spentMs: spent + Math.ceil(performance.now() - started) }, "source_check_observed");
+			if (check.status !== "skipped" || check.exitCode !== 0) {
+				rejectDraft(check, Error("MA4_SOURCE_CHECK_INCOMPLETE"));
+				continue;
+			}
+		}
 		const { evidence, result } = !s.generated && observed ? observed : await baseline(current);
 		if (s.generated) {
 			const generatedFile = files.at(-1)!;
@@ -319,62 +426,13 @@ export async function prepareSuite(input: {
 				diagnostic: publicPytestDiagnostic(result.diagnostic, current.tests, suite.files),
 			};
 		} catch (e) {
-			// Do not forward arbitrary container output to the model.
-			const overflow =
-				s.generated && result.status === "unsupported"
-					? /(STATIC_MIN|STATIC|COLLECTION) GENERATED_CASE_LIMIT (\d{1,12})\s*$/.exec(result.output)
-					: null;
-			const count = Number(overflow?.[2] ?? 0);
-			if (count > MAX_GENERATED_CASES) input.onCaseLimit?.(count, MAX_GENERATED_CASES);
 			if (
 				!s.generated ||
-				s.attempt >= 2 ||
-				s.runs >= s.baselineLimit ||
-				result.status === "timeout" ||
-				result.status === "sandbox_error"
-			) {
-				if (count > MAX_GENERATED_CASES) throw Error("MA4_GENERATED_CASE_LIMIT");
+				!(e instanceof Error) ||
+				!["MA4_BASELINE_INCOMPLETE", "MA4_BUG_NOT_REPRODUCED", "MA4_GENERATED_EXECUTION_ERROR"].includes(e.message)
+			)
 				throw e;
-			}
-			const rejection =
-				/SOURCE_REJECTED (SyntaxError|ValueError|UnicodeError) (\d+)(?: unsupported test at line (\d+))?/.exec(
-					result.output,
-				);
-			feedback =
-				rejection && (!overflow || rejection[3])
-					? "Unsupported Python: " + rejection[1] + " at line " + (rejection[3] ?? rejection[2])
-					: "";
-			if (rejection?.[3]) {
-				feedback += result.output.includes("DYNAMIC_PARAMETERS")
-					? ". Replace dynamic parameter sources with explicit literal rows."
-					: ". Remove unsupported imports, calls or assignments. Check the entire file.";
-			}
-			if (!feedback && !overflow)
-				feedback = "Baseline did not validate the proposed tests. Review the contract and imports.";
-			if (input.testContext)
-				feedback += " " + JSON.stringify({ status: result.status, passed: result.passed, failed: result.failed });
-			if (overflow && count > MAX_GENERATED_CASES) {
-				const lowerBound = overflow[1] === "STATIC_MIN";
-				feedback = {
-					code: "MA4_GENERATED_CASE_LIMIT",
-					stage: overflow[1] === "COLLECTION" ? "collection" : "static",
-					expandedCases: count,
-					lowerBound,
-					limit: MAX_GENERATED_CASES,
-					remainingRevisions: 1,
-					message: `Generated tests have ${lowerBound ? "at least " : ""}${count} expanded cases. The file limit is ${MAX_GENERATED_CASES}. Regenerate the full suite, combining redundant rows while retaining distinct requirements and boundaries. ${feedback}`,
-				};
-			}
-			save(
-				{
-					generated: undefined,
-					...(input.testContext && {
-						acceptedReply: undefined,
-						revisionDraft: rememberRejected(s.acceptedReply!, feedback),
-					}),
-				},
-				"draft_rejected",
-			);
+			rejectDraft(result, e);
 		}
 	}
 }

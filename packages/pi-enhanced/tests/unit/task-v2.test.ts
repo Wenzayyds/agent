@@ -216,6 +216,11 @@ it("requires an explicit host config for V2 writes and keeps the legacy toggle",
 		config(agentDir, { mode: "v2", modelPlanTool: true });
 		expect(load().config).toMatchObject({ mode: "v2", hostV2Writes: true });
 		expect(load().errors).toEqual([]);
+		config(join(root, ".pi"), { mode: "v2", modelProfile: "flash-high" });
+		expect(load().config.enabled).toBe(false);
+		config(agentDir, { mode: "v2", modelPlanTool: true, multiAgentTokenBudget: true, modelProfile: "flash-high" });
+		config(join(root, ".pi"), { mode: "v2" });
+		expect(load().config).toMatchObject({ modelProfile: "flash-high", hostV2Writes: true });
 		config(join(root, ".pi"), { mode: "v2", multiAgentTokenBudget: true });
 		expect(load().config.enabled).toBe(false);
 		config(join(root, ".pi"), { mode: "v2" });
@@ -273,6 +278,89 @@ it("releases analysis dependencies without manufacturing a pass, and blocks unpr
 				},
 			),
 		).toThrow(/PREPARE/);
+	} finally {
+		service.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("folds only independent Python file reading into the first product check without certifying it", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-reading-"));
+	const service = new TaskService(
+		new TaskProvider(createTaskStorageScope(createProjectScope({ cwd: root, agentDir: root }), root)), 20,
+	);
+	const read = { id: "read", title: "阅读 calc.py", expectedOutcome: "Find the signature", verification: "none" as const };
+	const fix = {
+		id: "fix", title: "Add a function", expectedOutcome: "Return a sum", verification: "pytest" as const,
+		timing: "after" as const, testSource: "generated" as const,
+	};
+	let i = 0;
+	function create(steps: [typeof read, typeof fix & { dependsOn?: string[] }]) {
+		const initial = service.create("Sum", [{ title: "Draft", expectedOutcome: "Draft" }], "current", null);
+		return updateModelPlan(service, {
+			session: "current", branch: [], reply: "create-" + ++i, productTaskId: initial.task.taskId,
+		}, { action: "create", goal: "Sum", steps });
+	}
+	try {
+		const one = create([read, fix]);
+		expect(one.steps).toHaveLength(1);
+		expect(one.steps[0]).toMatchObject({
+			status: "running", verificationStatus: "unverified", title: fix.title,
+			validation: { kind: "prepare_pytest", source: "generated", timing: "after" },
+		});
+		for (const text of [read.title, read.expectedOutcome, fix.expectedOutcome])
+			expect(one.steps[0]!.expectedOutcome).toContain(text);
+		expect(one.evidence).toHaveLength(0);
+		const linked = create([read, { ...fix, dependsOn: ["read"] }]);
+		expect(linked.steps[1]?.dependsOn).toEqual([linked.steps[0]?.stepId]);
+		expect(create([{ ...read, title: "Design the public API" }, fix]).steps).toHaveLength(2);
+		expect(() => create([read, { ...fix, id: read.id }])).toThrow("TASK_V2_STEP_IDS_INVALID");
+		expect(() => create([{ ...read, title: "  " }, fix])).toThrow();
+		expect(() => create([Object.assign({ timing: "before" as const }, read), fix])).toThrow("TASK_V2_RULE_CONFLICT");
+	} finally {
+		service.close();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+it("rejects a dependent before/after bug split atomically and accepts a corrected create", () => {
+	const root = mkdtempSync(join(tmpdir(), "pi-bug-plan-"));
+	const service = new TaskService(
+		new TaskProvider(createTaskStorageScope(createProjectScope({ cwd: root, agentDir: root }), root)), 20,
+	);
+	const read = { id: "read", title: "查看源码", expectedOutcome: "了解接口", verification: "none" as const };
+	const first = { id: "baseline", title: "检查边界", expectedOutcome: "Reproduce", verification: "pytest" as const };
+	const last = { ...first, id: "repair", title: "Fix", timing: "after" as const, dependsOn: ["baseline"] };
+	const initial = () => service.create("Repair", [{ title: "Draft", expectedOutcome: "Draft" }], "session", null);
+	const owner = { session: "session", branch: [], reply: "create" };
+	const change = { action: "create" as const, goal: "Repair", steps: [first, last] };
+	try {
+		const draft = service.get(initial().task.taskId)!;
+		const product = { ...owner, productTaskId: draft.task.taskId, productIntent: "bug" as const };
+		const seq = service.provider.getLastEventSeq(draft.task.taskId);
+		for (const proposal of [
+			change,
+			{ ...change, steps: [read, { ...first, timing: "before" as const }, { ...last, dependsOn: ["read", "baseline"] }] },
+		]) {
+			expect(() => updateModelPlan(service, product, proposal)).toThrow(/TASK_V2_BUG_PHASE_SPLIT.*baseline.*repair.*timing=before/);
+			expect(service.get(draft.task.taskId)).toEqual(draft);
+			expect(service.provider.getLastEventSeq(draft.task.taskId)).toBe(seq);
+			expect(service.provider.modelPlanEvents(draft.task.taskId)).toHaveLength(0);
+		}
+		expect(() => updateModelPlan(service, product, {
+			...change, steps: [first, { ...last, dependsOn: ["unknown"] }],
+		})).toThrow("TASK_V2_PRODUCT_REQUIRES_PYTEST");
+		const fixed = updateModelPlan(service, { ...product, reply: "corrected" }, { ...change, steps: [first] });
+		expect(fixed.steps).toHaveLength(1);
+		expect(fixed.steps[0]).toMatchObject({ status: "running", verificationStatus: "unverified" });
+		expect(fixed.evidence).toHaveLength(0);
+		for (const productIntent of ["feature", "coverage", "bug"] as const) {
+			const next = { ...owner, productTaskId: initial().task.taskId, productIntent, reply: productIntent };
+			const steps = productIntent === "bug" ? [first, { ...last, timing: "before" as const }] : change.steps;
+			const plan = updateModelPlan(service, next, { ...change, steps });
+			expect(plan.steps[1]?.dependsOn).toEqual([plan.steps[0]?.stepId]);
+		}
+		expect(updateModelPlan(service, owner, change).steps).toHaveLength(2);
 	} finally {
 		service.close();
 		rmSync(root, { recursive: true, force: true });

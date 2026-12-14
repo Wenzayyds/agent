@@ -1057,6 +1057,7 @@ class Coordinator {
 				this.state.testContext && {
 					testContext: {
 						stage: stage as "generation" | "revision" | "diagnosis",
+						sourceFiles: this.state.editFiles,
 						prompt,
 						draftHash: stage === "revision" ? this.state.preparation?.revisionDraft?.replyHash : undefined,
 					},

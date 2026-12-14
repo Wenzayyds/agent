@@ -42,6 +42,25 @@ describe("Batch H hard budget gateway", () => {
 	const flash: BudgetGatewayModel = { ...pro, modelId: "stub-flash", maxOutputTokens: 512,
 		pricing: { inputUsdPerMillion: 0.5, outputUsdPerMillion: 1.5 } };
 
+	it("binds Flash high to its approved tier and enforces cost before dispatch", async () => {
+		const url = "http://127.0.0.1:1";
+		const limits = { ...baseLimits, tier: "premium" as const, maxTotalTokens: 240_000 };
+		for (const multiAgentTokenBudget of [undefined, true, "legacy"] as const) {
+			await expect(gatewayFor(url, limits, { multiAgentTokenBudget })).rejects.toThrow("GATEWAY_BUDGET_TIER_INVALID");
+		}
+		const profile = { multiAgentTokenBudget: "flash-high" } as const;
+		await expect(gatewayFor(url, { ...limits, tier: "standard" }, profile)).rejects.toThrow("GATEWAY_BUDGET_TIER_INVALID");
+		await expect(gatewayFor(url, { ...limits, maxTotalTokens: 240_001 }, profile)).rejects.toThrow("GATEWAY_BUDGET_TIER_INVALID");
+		let calls = 0;
+		const gateway = await gatewayFor(url, { ...limits, maxTotalCostUsd: 0.0001 }, {
+			...profile,
+			fetch: async () => { calls++; throw Error("unexpected dispatch"); },
+		});
+		const response = await callGateway(gateway.url, "client-token");
+		expect(await response.json()).toEqual({ error: "GATEWAY_COST_BUDGET" });
+		expect(calls).toBe(0);
+	});
+
 	it.each([
 		{ delta: { reasoning_content: "PRIVATE", content: "" }, details: false, visible: false, tokens: 0 },
 		{ delta: { reasoning: "PRIVATE", content: "PRIVATE" }, details: false, visible: true, tokens: undefined },
@@ -1296,7 +1315,7 @@ describe("Batch H hard budget gateway", () => {
 async function gatewayFor(
 	upstreamBaseUrl: string,
 	limits: BudgetGatewayLimits,
-	options: Pick<Parameters<typeof startBudgetGateway>[0], "fetch" | "guardedClientRetry"> = {},
+	options: Pick<Parameters<typeof startBudgetGateway>[0], "fetch" | "guardedClientRetry" | "multiAgentTokenBudget"> = {},
 ): Promise<RunningBudgetGateway> {
 	const gateway = await startBudgetGateway({
 		runId: "budget-gateway-test",
